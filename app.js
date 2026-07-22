@@ -6,6 +6,7 @@
   var SETTINGS_KEY = 'nabis_inv_settings_v1';
   var WORKBOOK_KEY = 'nabis_inv_workbook_v1';
   var SOURCES_KEY = 'nabis_inv_sources_v1';
+  var WINS_KEY = 'nabis_inv_wins_v1';
   var ALL_SHEET = '__all__';
   var workbook = loadWorkbook();
   var importSources = loadImportSources();
@@ -28,6 +29,8 @@
   var lastSnapshot = {};
   var importDiff = null;
   var charts = {};
+  var impactCharts = {};
+  var wins = loadWins();
   var lineage = { model: null, selected: null, view: { tx: 0, ty: 0, scale: 1 } };
 
   var SCHEMA_MAP = {
@@ -112,6 +115,295 @@
     el.innerHTML = importSources.slice().reverse().slice(0, 8).map(function (s) {
       return '<li><strong>' + esc(s.sheet) + '</strong> · ' + esc(s.file) + '<br>' + s.rows + ' rows · ' + esc(s.type) + ' · ' + new Date(s.at).toLocaleString() + '</li>';
     }).join('');
+  }
+
+  function loadWins() {
+    try { return JSON.parse(localStorage.getItem(WINS_KEY) || '[]'); } catch (e) { return []; }
+  }
+  function saveWins() {
+    try { localStorage.setItem(WINS_KEY, JSON.stringify(wins)); } catch (e) { toast('Could not save wins archive'); }
+  }
+  function caseOpenedAt(c) {
+    if (!c || !c.history || !c.history.length) return null;
+    return c.history[0].at;
+  }
+  function winIdFor(r, closedAt) {
+    return r.key + '|' + (closedAt || '');
+  }
+  function archiveWin(r, c, silent) {
+    if (!r || !c || c.status !== 'closed' || !c.closedAt) return;
+    var id = winIdFor(r, c.closedAt);
+    if (wins.some(function (w) { return w.id === id; })) return;
+    var opened = caseOpenedAt(c);
+    var closed = new Date(c.closedAt);
+    var daysToResolve = opened ? Math.max(0, Math.round((closed - new Date(opened)) / 86400000)) : null;
+    var by = auditor();
+    if (!by && c.history && c.history.length) {
+      for (var i = c.history.length - 1; i >= 0; i--) {
+        if (c.history[i].by) { by = c.history[i].by; break; }
+      }
+    }
+    wins.push({
+      id: id,
+      caseKey: r.key,
+      closedAt: c.closedAt,
+      openedAt: opened,
+      daysToResolve: daysToResolve,
+      investigator: by || 'Unknown',
+      site: 'Nabis ROC',
+      product: r.product,
+      address: r.address,
+      sku: r.sku,
+      tag: r.tag,
+      batch: r.batch,
+      qty: r.qty,
+      metrc: r.metrc,
+      variance: r.variance,
+      varianceAbs: r.variance != null ? Math.abs(r.variance) : null,
+      flags: (r.flags || []).slice(),
+      priority: r.priority,
+      findings: (c.findings || '').trim(),
+      sheet: r.sheet
+    });
+    saveWins();
+    c.archivedWinId = id;
+    saveCases();
+    if (!silent) toast('Recorded in Impact report');
+  }
+  function sealCase(r, c) {
+    if (c.status !== 'closed') return;
+    if (!c.closedAt) c.closedAt = new Date().toISOString();
+    archiveWin(r, c);
+  }
+  function syncWinsFromClosedCases() {
+    var added = 0;
+    Object.keys(cases).forEach(function (key) {
+      var c = cases[key];
+      if (c.status !== 'closed' || !c.closedAt || c.archivedWinId) return;
+      var r = findRowAnywhere(key);
+      if (!r) {
+        r = { key: key, product: '—', address: '', sku: key.split('|')[2] || '', tag: '', batch: '', qty: null, metrc: null, variance: null, flags: [], priority: 0, sheet: '' };
+      }
+      archiveWin(r, c, true);
+      added++;
+    });
+    if (added) saveWins();
+  }
+  function findRowAnywhere(key) {
+    var rows = activeRows();
+    for (var i = 0; i < rows.length; i++) if (rows[i].key === key) return rows[i];
+    var names = workbook.sheetNames;
+    for (var s = 0; s < names.length; s++) {
+      if (names[s] === ALL_SHEET) continue;
+      var sheetRows = workbook.sheets[names[s]] || [];
+      for (var j = 0; j < sheetRows.length; j++) if (sheetRows[j].key === key) return sheetRows[j];
+    }
+    return null;
+  }
+  function winsInYear(year) {
+    return wins.filter(function (w) { return new Date(w.closedAt).getFullYear() === year; });
+  }
+  function winsInMonth(year, month) {
+    return wins.filter(function (w) {
+      var d = new Date(w.closedAt);
+      return d.getFullYear() === year && d.getMonth() === month;
+    });
+  }
+  function computeImpactStats() {
+    var now = new Date();
+    var y = now.getFullYear();
+    var ytd = winsInYear(y);
+    var prior = winsInYear(y - 1);
+    var month = winsInMonth(y, now.getMonth());
+    var days = ytd.filter(function (w) { return w.daysToResolve != null; }).map(function (w) { return w.daysToResolve; });
+    var avgDays = days.length ? (days.reduce(function (a, b) { return a + b; }, 0) / days.length) : null;
+    var varUnits = ytd.reduce(function (s, w) { return s + (w.varianceAbs || 0); }, 0);
+    var yoy = prior.length ? Math.round((ytd.length - prior.length) / prior.length * 100) : (ytd.length ? 100 : 0);
+    var flagCounts = {};
+    ytd.forEach(function (w) {
+      (w.flags || []).forEach(function (f) { flagCounts[f] = (flagCounts[f] || 0) + 1; });
+    });
+    var byInvestigator = {};
+    ytd.forEach(function (w) {
+      var inv = w.investigator || 'Unknown';
+      byInvestigator[inv] = (byInvestigator[inv] || 0) + 1;
+    });
+    return {
+      year: y, ytd: ytd, prior: prior, month: month, total: wins.length,
+      ytdCount: ytd.length, priorCount: prior.length, monthCount: month.length,
+      yoy: yoy, avgDays: avgDays, varUnits: varUnits, flagCounts: flagCounts, byInvestigator: byInvestigator
+    };
+  }
+  function destroyImpactCharts() {
+    Object.keys(impactCharts).forEach(function (k) { if (impactCharts[k]) impactCharts[k].destroy(); });
+    impactCharts = {};
+  }
+  function renderImpact() {
+    var el = $('impactContent');
+    var stats = computeImpactStats();
+    var yoyClass = stats.yoy >= 0 ? 'yoy-up' : 'yoy-down';
+    var yoySign = stats.yoy >= 0 ? '+' : '';
+
+    el.innerHTML =
+      '<div class="impact-hero">' +
+      '<h2>Investigation Impact — ' + stats.year + '</h2>' +
+      '<p>Permanent record of resolved discrepancies. Wins persist even when inventory data is cleared or re-imported.</p>' +
+      '</div>' +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">' +
+      '<button class="btn primary" id="btnImpactReport">Download management report</button>' +
+      '<button class="btn" id="btnExportWinsCsv">Export wins CSV</button>' +
+      '<button class="btn danger" id="btnClearWins">Clear wins archive</button>' +
+      '</div>' +
+      '<div class="dash-grid">' +
+      '<div class="dash-card"><div class="l">Resolved YTD (' + stats.year + ')</div><div class="v" style="color:var(--ok)">' + stats.ytdCount + '</div></div>' +
+      '<div class="dash-card"><div class="l">Resolved ' + (stats.year - 1) + '</div><div class="v">' + stats.priorCount + '</div></div>' +
+      '<div class="dash-card"><div class="l">YoY change</div><div class="v ' + yoyClass + '">' + yoySign + stats.yoy + '%</div></div>' +
+      '<div class="dash-card"><div class="l">This month</div><div class="v">' + stats.monthCount + '</div></div>' +
+      '<div class="dash-card"><div class="l">All-time resolved</div><div class="v">' + stats.total + '</div></div>' +
+      '<div class="dash-card"><div class="l">Avg days to resolve (YTD)</div><div class="v">' + (stats.avgDays != null ? stats.avgDays.toFixed(1) : '—') + '</div></div>' +
+      '<div class="dash-card"><div class="l">Variance units addressed (YTD)</div><div class="v">' + Math.round(stats.varUnits).toLocaleString() + '</div></div>' +
+      '</div>' +
+      '<div class="chart-row">' +
+      '<div class="chart-box wide"><h3>Resolutions by month — ' + stats.year + '</h3><div class="chart-wrap"><canvas id="chartImpactMonthly"></canvas></div></div>' +
+      '<div class="chart-box"><h3>Year over year</h3><div class="chart-wrap"><canvas id="chartImpactYoy"></canvas></div></div>' +
+      '<div class="chart-box"><h3>By issue type (YTD)</h3><div class="chart-wrap"><canvas id="chartImpactFlags"></canvas></div></div>' +
+      '</div>' +
+      '<div class="section-header" style="margin:16px 0 8px"><div><div class="section-title">Recent wins</div><div class="section-subtitle">Last 50 sealed investigations</div></div></div>' +
+      '<div style="overflow:auto;max-height:400px;border:1px solid var(--border);border-radius:var(--radius)">' +
+      '<table class="win-table"><thead><tr><th>Closed</th><th>Investigator</th><th>Product</th><th>Location</th><th>Var</th><th>Days</th><th>Findings</th></tr></thead>' +
+      '<tbody id="winsTableBody"></tbody></table></div>';
+
+    var tbody = $('winsTableBody');
+    var recent = wins.slice().sort(function (a, b) { return b.closedAt.localeCompare(a.closedAt); }).slice(0, 50);
+    if (!recent.length) {
+      tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:24px">No wins recorded yet. Close investigations with findings to build your track record.</td></tr>';
+    } else {
+      tbody.innerHTML = recent.map(function (w) {
+        var v = w.variance != null ? ((w.variance > 0 ? '+' : '') + w.variance) : '—';
+        return '<tr><td style="white-space:nowrap">' + new Date(w.closedAt).toLocaleDateString() + '</td>' +
+          '<td>' + esc(w.investigator) + '</td><td title="' + esc(w.product) + '">' + esc((w.product || '').slice(0, 28)) + '</td>' +
+          '<td class="mono" style="font-size:.68rem">' + esc(w.address || '—') + '</td>' +
+          '<td>' + v + '</td><td>' + (w.daysToResolve != null ? w.daysToResolve : '—') + '</td>' +
+          '<td style="max-width:220px;font-size:.72rem">' + esc((w.findings || '').slice(0, 100)) + (w.findings && w.findings.length > 100 ? '…' : '') + '</td></tr>';
+      }).join('');
+    }
+
+    $('btnImpactReport').onclick = exportImpactReport;
+    $('btnExportWinsCsv').onclick = exportWinsCsv;
+    $('btnClearWins').onclick = clearWinsArchive;
+
+    destroyImpactCharts();
+    var tx = cssVar('--text'), mt = cssVar('--muted'), bd = cssVar('--border');
+    var pal = [cssVar('--ok'), cssVar('--accent'), cssVar('--metrc'), cssVar('--warn'), cssVar('--purple')];
+
+    var months = [];
+    var monthCounts = [];
+    for (var m = 0; m < 12; m++) {
+      months.push(new Date(stats.year, m, 1).toLocaleString('default', { month: 'short' }));
+      monthCounts.push(winsInMonth(stats.year, m).length);
+    }
+    impactCharts.monthly = new Chart($('chartImpactMonthly'), {
+      type: 'line',
+      data: {
+        labels: months,
+        datasets: [{ label: 'Resolved', data: monthCounts, borderColor: cssVar('--ok'), backgroundColor: 'rgba(34,197,94,.15)', fill: true, tension: 0.3 }]
+      },
+      options: {
+        plugins: { legend: { display: false } },
+        scales: { x: { ticks: { color: mt }, grid: { color: bd } }, y: { ticks: { color: mt, stepSize: 1 }, grid: { color: bd } } },
+        maintainAspectRatio: false
+      }
+    });
+
+    var years = [stats.year - 2, stats.year - 1, stats.year].filter(function (yr) { return yr >= 2020; });
+    impactCharts.yoy = new Chart($('chartImpactYoy'), {
+      type: 'bar',
+      data: {
+        labels: years.map(String),
+        datasets: [{ label: 'Cases resolved', data: years.map(function (yr) { return winsInYear(yr).length; }), backgroundColor: pal[0], borderRadius: 6 }]
+      },
+      options: {
+        plugins: { legend: { display: false } },
+        scales: { x: { ticks: { color: mt }, grid: { display: false } }, y: { ticks: { color: mt, stepSize: 1 }, grid: { color: bd } } },
+        maintainAspectRatio: false
+      }
+    });
+
+    var flagEntries = Object.entries(stats.flagCounts).sort(function (a, b) { return b[1] - a[1]; }).slice(0, 8);
+    impactCharts.flags = new Chart($('chartImpactFlags'), {
+      type: 'doughnut',
+      data: {
+        labels: flagEntries.map(function (e) { return e[0].replace(/_/g, ' '); }),
+        datasets: [{ data: flagEntries.map(function (e) { return e[1]; }), backgroundColor: pal, borderColor: bd }]
+      },
+      options: { plugins: { legend: { position: 'bottom', labels: { color: tx, boxWidth: 12 } } }, maintainAspectRatio: false }
+    });
+  }
+  function exportImpactReport() {
+    var stats = computeImpactStats();
+    var lines = [
+      'NABIS ROC — INVENTORY INVESTIGATION IMPACT REPORT',
+      'Generated: ' + new Date().toLocaleString(),
+      'Site: Rochester, NY',
+      '',
+      '=== ' + stats.year + ' YEAR TO DATE ===',
+      'Cases resolved: ' + stats.ytdCount,
+      'Resolved in ' + (stats.year - 1) + ': ' + stats.priorCount,
+      'Year-over-year change: ' + (stats.yoy >= 0 ? '+' : '') + stats.yoy + '%',
+      'Resolved this month: ' + stats.monthCount,
+      'All-time resolved: ' + stats.total,
+      'Average days to resolve (YTD): ' + (stats.avgDays != null ? stats.avgDays.toFixed(1) : 'n/a'),
+      'Variance units addressed (YTD): ' + Math.round(stats.varUnits).toLocaleString(),
+      '',
+      '--- By investigator (YTD) ---'
+    ];
+    Object.keys(stats.byInvestigator).sort(function (a, b) { return stats.byInvestigator[b] - stats.byInvestigator[a]; }).forEach(function (inv) {
+      lines.push(inv + ': ' + stats.byInvestigator[inv] + ' cases');
+    });
+    lines.push('', '--- Monthly resolutions (' + stats.year + ') ---');
+    for (var m = 0; m < 12; m++) {
+      var cnt = winsInMonth(stats.year, m).length;
+      if (cnt) lines.push(new Date(stats.year, m, 1).toLocaleString('default', { month: 'long' }) + ': ' + cnt);
+    }
+    lines.push('', '--- Recent wins (last 15) ---');
+    wins.slice().sort(function (a, b) { return b.closedAt.localeCompare(a.closedAt); }).slice(0, 15).forEach(function (w, i) {
+      lines.push((i + 1) + '. [' + new Date(w.closedAt).toLocaleDateString() + '] ' + (w.product || '—') + ' @ ' + (w.address || '—') +
+        ' | Var: ' + (w.variance != null ? w.variance : 'n/a') + ' | ' + w.investigator);
+      lines.push('   ' + (w.findings || '').slice(0, 200));
+    });
+    var text = lines.join('\n');
+    var blob = new Blob([text], { type: 'text/plain' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'ROC_Impact_Report_' + stats.year + '_' + new Date().toISOString().slice(0, 10) + '.txt';
+    a.click();
+    toast('Management report downloaded');
+  }
+  function exportWinsCsv() {
+    var headers = ['closedAt', 'investigator', 'product', 'address', 'sku', 'tag', 'batch', 'qty', 'metrc', 'variance', 'daysToResolve', 'flags', 'findings'];
+    var lines = [headers.join(',')];
+    wins.slice().sort(function (a, b) { return b.closedAt.localeCompare(a.closedAt); }).forEach(function (w) {
+      lines.push([
+        w.closedAt, '"' + (w.investigator || '').replace(/"/g, '""') + '"',
+        '"' + (w.product || '').replace(/"/g, '""') + '"', '"' + (w.address || '').replace(/"/g, '""') + '"',
+        w.sku, w.tag, w.batch, w.qty, w.metrc, w.variance, w.daysToResolve,
+        '"' + (w.flags || []).join(';') + '"', '"' + (w.findings || '').replace(/"/g, '""') + '"'
+      ].join(','));
+    });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/csv' }));
+    a.download = 'investigation_wins_' + new Date().toISOString().slice(0, 10) + '.csv';
+    a.click();
+    toast('Wins CSV exported');
+  }
+  function clearWinsArchive() {
+    if (!confirm('Delete the permanent wins archive? This cannot be undone. Export a report first.')) return;
+    wins = [];
+    saveWins();
+    Object.keys(cases).forEach(function (k) { if (cases[k].archivedWinId) delete cases[k].archivedWinId; });
+    saveCases();
+    renderImpact();
+    toast('Wins archive cleared');
   }
 
   function loadCases() {
@@ -728,7 +1020,7 @@
   }
 
   function clearAllData() {
-    if (!confirm('Clear all imported data and investigation cases? Export session first if needed.')) return;
+    if (!confirm('Clear imported inventory data and open cases? Your Impact wins archive will be kept. Export session first if needed.')) return;
     workbook = { sheets: {}, sheetNames: [], fileName: '' };
     cases = {};
     importSources = [];
@@ -1054,7 +1346,10 @@
       var v = this.value;
       if (v === 'closed' && !canClose(c)) { alert('Complete checklist and findings (12+ chars) before closing.'); this.value = r.status; return; }
       c.status = v;
-      if (v === 'closed') c.closedAt = new Date().toISOString();
+      if (v === 'closed') {
+        c.closedAt = new Date().toISOString();
+        sealCase(r, c);
+      }
       logAction(c, 'Status → ' + statusLabel(v), auditor());
       saveCases();
       applyCaseToRow(r);
@@ -1093,12 +1388,13 @@
       c.status = 'closed';
       c.closedAt = new Date().toISOString();
       logAction(c, 'Investigation closed', auditor());
+      sealCase(r, c);
       saveCases();
       applyCaseToRow(r);
       applyQueue();
       renderTabs();
       renderSheetProgress();
-      toast('Case closed');
+      toast('Case closed — recorded in Impact');
     };
     var bl = $('btnLineage');
     if (bl) bl.onclick = function () { openLineageModal(r); };
@@ -1132,6 +1428,7 @@
 
   function refreshActiveView() {
     if (activeView === 'dashboard') renderDashboard();
+    else if (activeView === 'impact') renderImpact();
     else if (activeView === 'locations') renderLocationView();
     else if (activeView === 'skus') renderSkuView();
   }
@@ -1287,6 +1584,7 @@
     document.querySelectorAll('.view-panel').forEach(function (p) { p.classList.remove('active'); });
     $('view' + view.charAt(0).toUpperCase() + view.slice(1)).classList.add('active');
     if (view === 'dashboard') renderDashboard();
+    if (view === 'impact') renderImpact();
     if (view === 'locations') renderLocationView();
     if (view === 'skus') renderSkuView();
   }
@@ -1515,7 +1813,7 @@
     $('btnClearData').onclick = clearAllData;
 
     $('btnExportSession').onclick = function () {
-      var blob = new Blob([JSON.stringify({ cases: cases, exportedAt: new Date().toISOString(), auditor: auditor() }, null, 2)], { type: 'application/json' });
+      var blob = new Blob([JSON.stringify({ cases: cases, wins: wins, exportedAt: new Date().toISOString(), auditor: auditor() }, null, 2)], { type: 'application/json' });
       var a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
       a.download = 'investigation_session_' + new Date().toISOString().slice(0, 10) + '.json';
@@ -1530,6 +1828,12 @@
         try {
           var data = JSON.parse(e.target.result);
           cases = data.cases || data;
+          if (data.wins && data.wins.length) {
+            data.wins.forEach(function (w) {
+              if (!wins.some(function (x) { return x.id === w.id; })) wins.push(w);
+            });
+            saveWins();
+          }
           saveCases();
           applyQueue();
           toast('Session imported');
@@ -1539,6 +1843,7 @@
     };
     $('btnExportCSV').onclick = exportCSV;
     $('btnExportOpen').onclick = exportOpenCases;
+    $('btnExportImpact').onclick = exportImpactReport;
     $('btnTheme').onclick = function () {
       var next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
       document.documentElement.setAttribute('data-theme', next);
@@ -1592,6 +1897,7 @@
   }
 
   loadSnapshot();
+  syncWinsFromClosedCases();
   if (workbook.sheetNames.length) {
     buildSkuMap();
     workbook.sheetNames.forEach(function (s) {

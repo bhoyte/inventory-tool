@@ -29,6 +29,18 @@ You do **not** need one monolithic workbook. Build the picture over time:
 
 Use the **All sources** tab to search across every import at once. The sidebar **Data sources** list shows what you've loaded and when.
 
+## Impact & management reporting
+
+Closed investigations are **permanently archived** in the **Impact** tab — separate from live inventory data.
+
+- **Resolved YTD**, **YoY comparison**, monthly trend charts
+- **Variance units addressed**, average days to resolve
+- **By investigator** and **by issue type** breakdowns
+- **Download management report** (plain-text, ready to email)
+- **Export wins CSV** for spreadsheets
+
+Wins survive **Clear data** and workbook re-imports. Use **Export session** to back up wins + cases together.
+
 ## Features
 
 - **Investigate** — queues, priority scoring, filters, pagination, case checklists, findings, audit trail

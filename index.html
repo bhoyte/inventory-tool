@@ -186,6 +186,14 @@ body.compact td{padding:3px 7px}body.compact th{padding:4px 7px}
 .preview-box{max-height:120px;overflow:auto;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:8px;font-size:.7rem;color:var(--muted);margin-top:8px}
 .source-list{font-size:.7rem;color:var(--muted);line-height:1.5;margin-top:10px}
 .source-list li{margin-bottom:4px;list-style:none;padding-left:10px;border-left:2px solid var(--border)}
+.win-table{width:100%;font-size:.76rem;border-collapse:collapse}
+.win-table th,.win-table td{padding:8px 10px;border-bottom:1px solid var(--border);text-align:left}
+.win-table th{font-size:.64rem;text-transform:uppercase;color:var(--muted);position:sticky;top:0;background:var(--surface)}
+.impact-hero{background:linear-gradient(135deg,rgba(79,142,247,.12),rgba(34,197,94,.08));border:1px solid var(--border);border-radius:var(--radius);padding:18px 20px;margin-bottom:16px}
+.impact-hero h2{font-size:1.1rem;margin-bottom:4px}
+.impact-hero p{font-size:.78rem;color:var(--muted)}
+.yoy-up{color:var(--ok);font-weight:700}
+.yoy-down{color:var(--danger);font-weight:700}
 </style>
 </head>
 <body>
@@ -209,6 +217,7 @@ body.compact td{padding:3px 7px}body.compact th{padding:4px 7px}
       <button class="btn" id="btnClearData" title="Clear all imported data">Clear data</button>
       <button class="btn" id="btnImportSession" title="Import investigation session JSON">Import session</button>
       <input type="file" id="sessionInput" accept=".json" hidden>
+      <button class="btn" id="btnExportImpact">Impact report</button>
       <button class="btn" id="btnExportSession">Export session</button>
       <button class="btn" id="btnExportCSV">Export CSV</button>
       <button class="btn" id="btnExportOpen">Copy open cases</button>
@@ -220,6 +229,7 @@ body.compact td{padding:3px 7px}body.compact th{padding:4px 7px}
   <nav class="view-tabs" id="viewTabs">
     <button class="vtab active" data-view="investigate">Investigate</button>
     <button class="vtab" data-view="dashboard">Dashboard</button>
+    <button class="vtab" data-view="impact">Impact</button>
     <button class="vtab" data-view="locations">By Location</button>
     <button class="vtab" data-view="skus">By SKU</button>
   </nav>
@@ -306,7 +316,8 @@ body.compact td{padding:3px 7px}body.compact th{padding:4px 7px}
       </aside>
     </div>
   </div>
-  <div class="view-panel" id="viewDashboard"><div class="dash" id="dashContent"><div class="empty"><h2>Dashboard</h2><p>Load a workbook to see KPIs and charts.</p></div></div></div>
+  <motion style="display:contents"></motion><div class="view-panel" id="viewDashboard"><div class="dash" id="dashContent"><div class="empty"><h2>Dashboard</h2><p>Load a workbook to see KPIs and charts.</p></div></div></div>
+  <motion style="display:contents"></motion><div class="view-panel" id="viewImpact"><div class="dash" id="impactContent"></div></div>
   <div class="view-panel" id="viewLocations"><div class="dash" id="locContent"></div></div>
   <div class="view-panel" id="viewSkus"><div class="dash" id="skuContent"></div></div>
 </div>
