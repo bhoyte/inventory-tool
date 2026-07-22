@@ -5,9 +5,29 @@ Unified **Inventory Investigation Platform** for Nabis ROC warehouse operations 
 ## Quick start
 
 1. Open `index.html` in a browser (Chrome recommended).
-2. Drop your InfoPlus / PICC migration workbook (`.xlsx` or `.csv`).
-3. Work investigations from the **Needs investigation** queue.
-4. Export session JSON to preserve case work between reloads.
+2. **Add files one at a time** — single CSVs, multiple CSVs, or a full workbook.
+3. For each import, choose how it should land (see below).
+4. Work investigations from the **Needs investigation** queue.
+5. Export session JSON to preserve case work between reloads.
+
+## Iterative multi-source import
+
+You do **not** need one monolithic workbook. Build the picture over time:
+
+| Import mode | When to use |
+|-------------|-------------|
+| **Add as new source tab** | Default for CSVs. InfoPlus export → add. METRC export → add. Stakeholder file → add. Each becomes its own tab. |
+| **Merge into existing records** | METRC CSV to fill in compliance qty on rows you already have from InfoPlus. Match by tag, SKU+location, etc. Conflicts are **flagged**, not silently overwritten. |
+| **Replace all data** | Fresh start from one full workbook export. |
+
+**Source types** (auto-detected or pick manually):
+
+- InfoPlus / PICC
+- METRC export (`Label`, `Quantity`, etc.)
+- Migration log
+- Stakeholder / other — shows **column mapping** UI for non-standard headers
+
+Use the **All sources** tab to search across every import at once. The sidebar **Data sources** list shows what you've loaded and when.
 
 ## Features
 
