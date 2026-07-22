@@ -4,6 +4,8 @@
 
   var SESSION_KEY = 'nabis_inv_platform_v2';
   var SETTINGS_KEY = 'nabis_inv_settings_v1';
+  var LEADER_SESSION_KEY = 'nabis_leader_session_v1';
+  var LEADER_SESSION_MS = 30 * 60 * 1000;
   var WORKBOOK_KEY = 'nabis_inv_workbook_v1';
   var SOURCES_KEY = 'nabis_inv_sources_v1';
   var WINS_KEY = 'nabis_inv_wins_v1';
@@ -268,10 +270,10 @@
   function renderPhotoSection(r, c) {
     var grid = $('photoGrid');
     if (!grid) return;
-    grid.innerHTML = '<div style="color:var(--muted);font-size:.74rem">Loading…</motion></motion></div>';
+    grid.innerHTML = '<div style="color:var(--muted);font-size:.74rem">Loading…</div>';
     dbPhotosForCase(r.key).then(function (photos) {
       if (!photos.length) {
-        grid.innerHTML = '<motion style="display:contents"></motion><div class="photo-drop">No photos yet — use Add photo or drop images here</div>';
+        grid.innerHTML = '<div class="photo-drop">No photos yet — use Add photo or drop images here</div>';
         return;
       }
       grid.innerHTML = photos.map(function (p) {
@@ -722,6 +724,142 @@
     try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (e) {}
   }
   function auditor() { return ($('auditorName').value || '').trim(); }
+  function hashPin(p) {
+    var h = 5381;
+    for (var i = 0; i < p.length; i++) h = ((h << 5) + h) ^ p.charCodeAt(i);
+    return String(h >>> 0);
+  }
+  function isLeader() {
+    try {
+      var s = JSON.parse(sessionStorage.getItem(LEADER_SESSION_KEY) || 'null');
+      return s && s.until && Date.now() < s.until;
+    } catch (e) { return false; }
+  }
+  function leaderDisplayName() {
+    try {
+      var s = JSON.parse(sessionStorage.getItem(LEADER_SESSION_KEY) || 'null');
+      return (s && s.name) || settings.leaderName || 'Leader';
+    } catch (e) { return settings.leaderName || 'Leader'; }
+  }
+  function setLeaderSession(name) {
+    sessionStorage.setItem(LEADER_SESSION_KEY, JSON.stringify({
+      name: name || settings.leaderName || 'Leader',
+      until: Date.now() + LEADER_SESSION_MS
+    }));
+  }
+  function clearLeaderSession() {
+    sessionStorage.removeItem(LEADER_SESSION_KEY);
+  }
+  function tryLeaderSignIn(pin, name) {
+    pin = (pin || '').trim();
+    if (!settings.leaderPin) {
+      if (pin.length < 4) { toast('PIN must be at least 4 characters'); return false; }
+      settings.leaderPin = hashPin(pin);
+      settings.leaderName = (name || '').trim() || 'Supervisor';
+      saveSettings();
+      setLeaderSession(settings.leaderName);
+      toast('Leader PIN set — you are signed in');
+      return true;
+    }
+    if (hashPin(pin) !== settings.leaderPin) { toast('Incorrect PIN'); return false; }
+    setLeaderSession((name || '').trim() || settings.leaderName);
+    toast('Signed in as leader');
+    return true;
+  }
+  function updateLeaderButton() {
+    var btn = $('btnLeader');
+    if (!btn) return;
+    if (isLeader()) {
+      btn.textContent = 'Leader ✓';
+      btn.classList.add('leader-on');
+      btn.title = 'Signed in as ' + leaderDisplayName() + ' · click to manage';
+    } else {
+      btn.textContent = 'Leader';
+      btn.classList.remove('leader-on');
+      btn.title = 'Sign in to approve submitted investigations';
+    }
+  }
+  function investigatorStatusOptions(current) {
+    var opts = ['open', 'in_progress', 'blocked', 'ready'];
+    if (current === 'pending_approval') opts.push('pending_approval');
+    if (isLeader()) {
+      if (opts.indexOf('pending_approval') < 0 && current === 'pending_approval') opts.push('pending_approval');
+      opts.push('closed');
+    }
+    return opts;
+  }
+  function submitForApproval(r, c) {
+    if (!canClose(c)) return;
+    c.status = 'pending_approval';
+    c.submittedAt = new Date().toISOString();
+    c.submittedBy = auditor();
+    logAction(c, 'Submitted for leader approval', auditor());
+    saveCases();
+    applyCaseToRow(r);
+    applyQueue();
+    updateClosureUI(r);
+    renderTabs();
+    renderSheetProgress();
+    openDetail(r.key);
+    toast('Submitted — awaiting leader approval');
+  }
+  function withdrawSubmission(r, c) {
+    if (c.status !== 'pending_approval') return;
+    c.status = 'in_progress';
+    delete c.submittedAt;
+    delete c.submittedBy;
+    logAction(c, 'Submission withdrawn', auditor());
+    saveCases();
+    applyCaseToRow(r);
+    applyQueue();
+    updateClosureUI(r);
+    openDetail(r.key);
+    toast('Submission withdrawn — continue investigation');
+  }
+  function approveAndClose(r, c) {
+    if (!isLeader()) { toast('Leader sign-in required'); return; }
+    if (c.status !== 'pending_approval') return;
+    c.status = 'closed';
+    c.closedAt = new Date().toISOString();
+    c.approvedBy = leaderDisplayName();
+    logAction(c, 'Approved and closed by leader', c.approvedBy);
+    sealCase(r, c);
+    saveCases();
+    applyCaseToRow(r);
+    applyQueue();
+    renderTabs();
+    renderSheetProgress();
+    updateClosureUI(r);
+    toast('Case approved and closed — recorded in Impact');
+  }
+  function returnForRevision(r, c) {
+    if (!isLeader()) { toast('Leader sign-in required'); return; }
+    if (c.status !== 'pending_approval') return;
+    var note = prompt('Reason for return (optional):', '');
+    c.status = 'in_progress';
+    delete c.submittedAt;
+    delete c.submittedBy;
+    logAction(c, 'Returned for revision' + (note ? ': ' + note : ''), leaderDisplayName());
+    saveCases();
+    applyCaseToRow(r);
+    applyQueue();
+    updateClosureUI(r);
+    openDetail(r.key);
+    toast('Returned to investigator');
+  }
+  function openLeaderModal() {
+    var setup = !settings.leaderPin;
+    $('leaderModalHint').textContent = setup
+      ? 'No leader PIN is configured yet. Set a PIN your supervisor will use to approve case closures.'
+      : (isLeader() ? 'You are signed in as ' + leaderDisplayName() + '.' : 'Sign in to approve or return submitted investigations.');
+    $('leaderNameField').style.display = setup ? '' : 'none';
+    $('leaderPinInput').value = '';
+    if ($('leaderNameInput')) $('leaderNameInput').value = settings.leaderName || '';
+    $('leaderSignIn').style.display = isLeader() ? 'none' : '';
+    $('leaderSignOut').style.display = isLeader() ? '' : 'none';
+    $('leaderModal').classList.add('show');
+    setTimeout(function () { $('leaderPinInput').focus(); }, 100);
+  }
   function toast(msg) {
     var el = $('toast');
     el.textContent = msg;
@@ -981,7 +1119,7 @@
       if (!r.autoInvestigate) cases[r.key].status = 'closed';
     } else if (!cases[r.key].checklist || !cases[r.key].checklist.length) {
       cases[r.key].checklist = defaultChecklist(r);
-    } else if (prev && cases[r.key].status === 'closed' && (prev.qty !== r.qty || prev.metrc !== r.metrc)) {
+    } else if (prev && (cases[r.key].status === 'closed' || cases[r.key].status === 'pending_approval') && (prev.qty !== r.qty || prev.metrc !== r.metrc)) {
       cases[r.key].status = 'open';
       logAction(cases[r.key], 'Reopened — quantities changed on re-import', auditor());
     }
@@ -1332,10 +1470,11 @@
   }
 
   function statusLabel(s) {
-    return { open: 'Open', in_progress: 'In progress', blocked: 'Blocked', ready: 'Ready', closed: 'Closed' }[s] || s;
+    return { open: 'Open', in_progress: 'In progress', blocked: 'Blocked', ready: 'Ready', pending_approval: 'Awaiting approval', closed: 'Closed' }[s] || s;
   }
   function statusClass(s) {
     if (s === 'closed') return 'st-closed';
+    if (s === 'pending_approval') return 'st-pending';
     if (s === 'in_progress') return 'st-progress';
     if (s === 'blocked') return 'st-blocked';
     if (s === 'ready') return 'st-ready';
@@ -1390,7 +1529,8 @@
     if (activeQueue === 'needs') filtered = rows.filter(function (r) { return r.autoInvestigate && r.status === 'open'; });
     else if (activeQueue === 'progress') filtered = rows.filter(function (r) { return r.status === 'in_progress'; });
     else if (activeQueue === 'blocked') filtered = rows.filter(function (r) { return r.status === 'blocked'; });
-    else if (activeQueue === 'ready') filtered = rows.filter(function (r) { return r.readyToClose && r.status !== 'closed'; });
+    else if (activeQueue === 'ready') filtered = rows.filter(function (r) { return r.readyToClose && r.status !== 'closed' && r.status !== 'pending_approval'; });
+    else if (activeQueue === 'pending') filtered = rows.filter(function (r) { return r.status === 'pending_approval'; });
     else if (activeQueue === 'closed') filtered = rows.filter(function (r) { return r.status === 'closed'; });
     else filtered = rows;
 
@@ -1473,7 +1613,8 @@
     $('qNeeds').textContent = rows.filter(function (r) { return r.autoInvestigate && r.status === 'open'; }).length;
     $('qProgress').textContent = rows.filter(function (r) { return r.status === 'in_progress'; }).length;
     $('qBlocked').textContent = rows.filter(function (r) { return r.status === 'blocked'; }).length;
-    $('qReady').textContent = rows.filter(function (r) { return r.readyToClose && r.status !== 'closed'; }).length;
+    $('qReady').textContent = rows.filter(function (r) { return r.readyToClose && r.status !== 'closed' && r.status !== 'pending_approval'; }).length;
+    $('qPending').textContent = rows.filter(function (r) { return r.status === 'pending_approval'; }).length;
     $('qClosed').textContent = rows.filter(function (r) { return r.status === 'closed'; }).length;
     $('qAll').textContent = rows.length;
   }
@@ -1521,7 +1662,7 @@
       prevSku = r.sku;
       var flagPills = r.flags.map(function (f) { return '<span class="pill pill-' + f + '">' + f.replace(/_/g, ' ') + '</span>'; }).join('');
       var phys = r.physical !== null && r.physical !== '' ? r.physical : '—';
-      return '<tr class="' + (r.key === selectedKey ? 'sel' : '') + (r.status === 'closed' ? ' closed' : '') + '" style="' + groupBorder + '" data-key="' + esc(r.key) + '">' +
+      return '<tr class="' + (r.key === selectedKey ? 'sel' : '') + (r.status === 'closed' ? ' closed' : '') + (r.status === 'pending_approval' ? ' pending' : '') + '" style="' + groupBorder + '" data-key="' + esc(r.key) + '">' +
         '<td class="' + pri + '" style="text-align:right;font-weight:700">' + r.priority + '</td>' +
         '<td><span class="st ' + statusClass(r.status) + '">' + statusLabel(r.status) + '</span></td>' +
         '<td class="mono" style="font-size:.7rem">' + hilite(r.address, q) + '</td>' +
@@ -1610,13 +1751,13 @@
       '<div class="fld"><div class="fl">Batch</div><div class="fv mono">' + esc(r.batch || '—') + '</div></div>' +
       '<div class="fld"><div class="fl">Notes</div><div class="fv" style="font-size:.76rem;color:var(--note)">' + esc(r.notes || '—') + '</div></div></div>' +
       insightHtml + relatedHtml +
-      '<div class="section"><motion style="display:contents"></motion><div class="section-title">Photo evidence</div>' +
+      '<div class="section"><div class="section-title">Photo evidence</div>' +
       '<label class="btn" style="cursor:pointer;margin-bottom:6px">Add photo<input type="file" id="photoInput" accept="image/*" capture="environment" multiple hidden></label>' +
       '<div class="photo-grid" id="photoGrid"></div>' +
       '<div class="photo-drop" id="photoDrop">Or drop images here (bin labels, floor photos, METRC screens)</div></div>' +
       '<div class="section"><div class="section-title">Investigation</div>' +
       '<select class="status-sel" id="statusSel">' +
-      ['open', 'in_progress', 'blocked', 'ready', 'closed'].map(function (s) {
+      investigatorStatusOptions(r.status).map(function (s) {
         return '<option value="' + s + '"' + (r.status === s ? ' selected' : '') + '>' + statusLabel(s) + '</option>';
       }).join('') + '</select>' +
       '<div class="section-title">Closure checklist</div><div class="checklist" id="checklist">' + checklistHtml + '</div>' +
@@ -1629,6 +1770,17 @@
       }).join('') + '</ul></div>';
 
     bindDetailEvents(r, c);
+    if (r.status === 'pending_approval' && !isLeader()) {
+      var fb = $('findingsBox');
+      if (fb) fb.readOnly = true;
+      document.querySelectorAll('#checklist input').forEach(function (cb) { cb.disabled = true; });
+      var pi = $('physicalInput');
+      if (pi) pi.readOnly = true;
+      var ss = $('statusSel');
+      if (ss) ss.disabled = true;
+      var mr = $('btnMarkReady');
+      if (mr) mr.style.display = 'none';
+    }
     renderPhotoSection(r, c);
     updateClosureUI(r);
     renderTable();
@@ -1645,10 +1797,17 @@
     };
     $('statusSel').onchange = function () {
       var v = this.value;
+      if (v === 'closed' && !isLeader()) {
+        alert('Only a signed-in leader can close investigations. Submit for approval when your work is complete.');
+        this.value = r.status;
+        return;
+      }
       if (v === 'closed' && !canClose(c)) { alert('Complete checklist and findings (12+ chars) before closing.'); this.value = r.status; return; }
+      if (v === 'pending_approval' && v !== r.status) { this.value = r.status; return; }
       c.status = v;
       if (v === 'closed') {
         c.closedAt = new Date().toISOString();
+        c.approvedBy = leaderDisplayName();
         sealCase(r, c);
       }
       logAction(c, 'Status → ' + statusLabel(v), auditor());
@@ -1684,19 +1843,10 @@
       updateClosureUI(r);
       openDetail(r.key);
     };
-    $('btnCloseCase').onclick = function () {
-      if (!canClose(c)) return;
-      c.status = 'closed';
-      c.closedAt = new Date().toISOString();
-      logAction(c, 'Investigation closed', auditor());
-      sealCase(r, c);
-      saveCases();
-      applyCaseToRow(r);
-      applyQueue();
-      renderTabs();
-      renderSheetProgress();
-      toast('Case closed — recorded in Impact');
-    };
+    $('btnSubmitCase').onclick = function () { submitForApproval(r, c); };
+    $('btnWithdrawCase').onclick = function () { withdrawSubmission(r, c); };
+    $('btnApproveCase').onclick = function () { approveAndClose(r, c); };
+    $('btnReturnCase').onclick = function () { returnForRevision(r, c); };
     var bl = $('btnLineage');
     if (bl) bl.onclick = function () { openLineageModal(r); };
     document.querySelectorAll('.related-item').forEach(function (el) {
@@ -1732,11 +1882,46 @@
     var done = c.checklist.filter(function (x) { return x.done; }).length;
     var total = c.checklist.length;
     $('checkProgress').style.width = (total ? Math.round(done / total * 100) : 0) + '%';
+    var submitBtn = $('btnSubmitCase');
+    var withdrawBtn = $('btnWithdrawCase');
+    var approveBtn = $('btnApproveCase');
+    var returnBtn = $('btnReturnCase');
+    var canSubmit = canClose(c);
+    var pending = r.status === 'pending_approval';
+    var closed = r.status === 'closed';
+    var leader = isLeader();
+
+    submitBtn.style.display = 'none';
+    withdrawBtn.style.display = 'none';
+    approveBtn.style.display = 'none';
+    returnBtn.style.display = 'none';
+
+    if (closed) {
+      $('closureHint').textContent = 'Investigation closed' + (c.approvedBy ? ' · Approved by ' + c.approvedBy : '');
+      submitBtn.disabled = true;
+      return;
+    }
+    if (pending) {
+      var submitted = 'Submitted' + (c.submittedBy ? ' by ' + c.submittedBy : '') +
+        (c.submittedAt ? ' · ' + new Date(c.submittedAt).toLocaleString() : '');
+      if (leader) {
+        $('closureHint').textContent = submitted + ' — review and approve or return for revision.';
+        approveBtn.style.display = '';
+        returnBtn.style.display = '';
+      } else {
+        $('closureHint').textContent = submitted + ' — awaiting leader approval.';
+        withdrawBtn.style.display = '';
+      }
+      return;
+    }
     var hints = [];
     if ((c.findings || '').trim().length < 12) hints.push('Findings need at least 12 characters.');
     if (done < total) hints.push((total - done) + ' checklist item(s) remaining.');
-    $('closureHint').textContent = hints.length ? hints.join(' ') : 'Ready to close — document and seal this investigation.';
-    $('btnCloseCase').disabled = !canClose(c) || r.status === 'closed';
+    $('closureHint').textContent = hints.length
+      ? hints.join(' ')
+      : 'Ready to submit — your leader will review and approve closure.';
+    submitBtn.style.display = '';
+    submitBtn.disabled = !canSubmit;
   }
 
   function refreshActiveView() {
@@ -1777,7 +1962,7 @@
 
     var zones = {};
     nz.forEach(function (r) { zones[r.zone] = (zones[r.zone] || 0) + (r.qty || 0); });
-    var statusCounts = { open: 0, in_progress: 0, blocked: 0, ready: 0, closed: 0 };
+    var statusCounts = { open: 0, in_progress: 0, blocked: 0, ready: 0, pending_approval: 0, closed: 0 };
     flagged.forEach(function (r) { if (statusCounts[r.status] !== undefined) statusCounts[r.status]++; });
     var topVar = rows.filter(function (r) { return r.varianceMismatch; })
       .sort(function (a, b) { return Math.abs(b.variance) - Math.abs(a.variance); }).slice(0, 15);
@@ -2177,6 +2362,26 @@
       saveSettings();
       if (activeView === 'dashboard') renderDashboard();
     };
+    $('btnLeader').onclick = openLeaderModal;
+    $('leaderModalClose').onclick = function () { $('leaderModal').classList.remove('show'); };
+    $('leaderSignIn').onclick = function () {
+      var name = $('leaderNameInput') ? $('leaderNameInput').value : '';
+      if (tryLeaderSignIn($('leaderPinInput').value, name)) {
+        $('leaderModal').classList.remove('show');
+        updateLeaderButton();
+        if (selectedKey) openDetail(selectedKey);
+      }
+    };
+    $('leaderSignOut').onclick = function () {
+      clearLeaderSession();
+      updateLeaderButton();
+      $('leaderModal').classList.remove('show');
+      toast('Signed out');
+      if (selectedKey) openDetail(selectedKey);
+    };
+    $('leaderPinInput').onkeydown = function (e) {
+      if (e.key === 'Enter') $('leaderSignIn').click();
+    };
     $('btnShortcuts').onclick = function () { $('shortcutsModal').classList.add('show'); };
     $('shortcutsClose').onclick = function () { $('shortcutsModal').classList.remove('show'); };
     $('lineageClose').onclick = function () { $('lineageModal').classList.remove('show'); };
@@ -2193,6 +2398,7 @@
         $('lineageModal').classList.remove('show');
         $('shortcutsModal').classList.remove('show');
         $('importModal').classList.remove('show');
+        $('leaderModal').classList.remove('show');
         $('photoLightbox').classList.remove('show');
         return;
       }
@@ -2237,5 +2443,6 @@
   }
   renderSourceList();
   bindEvents();
+  updateLeaderButton();
   applyQueue();
 })();

@@ -53,9 +53,24 @@ Closed investigations are **permanently archived** in the **Impact** tab — sep
 
 Wins survive **Clear data** and workbook re-imports. Use **Export session** to back up wins + cases together.
 
+## Leader approval workflow
+
+Investigators **cannot close cases directly**. When your work is complete:
+
+1. Finish the **closure checklist** and **findings** (12+ characters).
+2. Click **Submit for approval** — the case moves to **Awaiting approval**.
+3. Your leader signs in via the **Leader** button (PIN required) and either **Approves & closes** or **Returns for revision**.
+
+| Role | What you can do |
+|------|-----------------|
+| **Investigator** | Work cases, submit when eligible, withdraw a pending submission |
+| **Leader** | Review submitted cases, approve closure (archives to Impact), or send back |
+
+On first use, the leader sets a shared PIN (stored locally in browser settings). Leader sessions expire after 30 minutes.
+
 ## Features
 
-- **Investigate** — queues, priority scoring, filters, pagination, case checklists, findings, audit trail
+- **Investigate** — queues, priority scoring, filters, pagination, case checklists, findings, leader approval, audit trail
 - **Dashboard** — zone inventory, investigation status, variance charts
 - **By Location / By SKU** — grouped views that drill into the investigate table
 - **METRC Lineage** — paste package history from METRC to visualize splits and adjustments
