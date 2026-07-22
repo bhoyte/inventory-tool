@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Nabis ROC inventory investigation platform — METRC, InfoPlus, discrepancy resolution">
+<title>Nabis Inventory Investigation Platform</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<style>
+:root,[data-theme="dark"]{
+  --bg:#0a0d12;--surface:#11161e;--surface2:#171e28;--surface3:#1e2733;--border:#2a3544;
+  --text:#e8edf4;--muted:#8b97a8;--faint:#5c6b7d;
+  --accent:#4f8ef7;--accent2:#7c5cf0;--metrc:#22c97a;--metrc-dim:#0f8a52;
+  --ok:#22c55e;--warn:#f59e0b;--danger:#ef4444;--cyan:#06b6d4;--purple:#a855f7;--note:#34d399;--orange:#f97316;
+  --row-hover:rgba(79,142,247,.07);--selected:rgba(79,142,247,.16);
+  --shadow:0 8px 32px rgba(0,0,0,.45);--radius:10px;--font:'Inter',system-ui,sans-serif;--mono:'JetBrains Mono',monospace;
+}
+[data-theme="light"]{
+  --bg:#f4f6f9;--surface:#fff;--surface2:#f8fafc;--surface3:#eef2f7;--border:#d8dee8;
+  --text:#1a2332;--muted:#5c6b7d;--faint:#94a3b8;
+  --row-hover:rgba(79,142,247,.06);--selected:rgba(79,142,247,.12);--shadow:0 8px 24px rgba(15,23,42,.08);
+}
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{font-family:var(--font);background:var(--bg);color:var(--text);line-height:1.45;overflow:hidden}
+button,input,select,textarea{font:inherit;color:inherit}
+.mono{font-family:var(--mono)}
+.app{display:grid;grid-template-rows:auto auto 1fr;height:100vh}
+.top{background:var(--surface);border-bottom:1px solid var(--border);padding:10px 16px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;z-index:20}
+.brand{display:flex;align-items:center;gap:10px;min-width:0}
+.logo{width:36px;height:36px;border-radius:9px;background:linear-gradient(135deg,var(--accent),var(--accent2));display:grid;place-items:center;font-weight:800;font-size:.85rem;color:#fff;flex-shrink:0}
+.brand h1{font-size:.95rem;font-weight:700}
+.brand p{font-size:.68rem;color:var(--muted)}
+.load-zone{border:1px dashed var(--border);border-radius:8px;padding:7px 12px;font-size:.74rem;color:var(--muted);cursor:pointer;max-width:360px}
+.load-zone:hover,.load-zone.drag{border-color:var(--accent);color:var(--accent);background:rgba(79,142,247,.05)}
+.load-zone.loaded{border-style:solid;color:var(--ok);border-color:rgba(34,197,94,.4)}
+.top-actions{margin-left:auto;display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.inp{background:var(--surface2);border:1px solid var(--border);border-radius:7px;padding:6px 10px;font-size:.76rem;min-width:0}
+.btn{background:var(--surface2);border:1px solid var(--border);border-radius:7px;padding:6px 11px;font-size:.74rem;font-weight:600;cursor:pointer;white-space:nowrap}
+.btn:hover{border-color:var(--accent);color:var(--accent)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.primary:hover{filter:brightness(1.06);color:#fff}
+.btn.on{background:rgba(79,142,247,.14);border-color:var(--accent);color:var(--accent)}
+.btn.danger{border-color:rgba(239,68,68,.45);color:var(--danger)}
+.view-tabs{display:flex;gap:4px;padding:6px 16px;background:var(--surface2);border-bottom:1px solid var(--border);flex-wrap:wrap}
+.vtab{padding:6px 12px;border-radius:7px;border:1px solid transparent;font-size:.76rem;font-weight:600;color:var(--muted);cursor:pointer}
+.vtab:hover{color:var(--text);border-color:var(--border)}
+.vtab.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+.main{display:grid;grid-template-columns:220px minmax(0,1fr) 400px;min-height:0}
+@media(max-width:1200px){.main{grid-template-columns:200px 1fr}.detail{position:fixed;right:0;top:0;bottom:0;width:min(420px,100vw);z-index:60;transform:translateX(100%);transition:transform .2s;box-shadow:var(--shadow)}.detail.open{transform:none}}
+.sidebar{border-right:1px solid var(--border);background:var(--surface);padding:12px;overflow-y:auto}
+.sidebar h3{font-size:.64rem;text-transform:uppercase;letter-spacing:.55px;color:var(--muted);margin-bottom:8px}
+.queue-btn{width:100%;text-align:left;padding:9px 10px;border-radius:8px;border:1px solid var(--border);background:var(--surface2);margin-bottom:6px;cursor:pointer;position:relative}
+.queue-btn:hover{border-color:var(--accent)}
+.queue-btn.active{border-color:var(--accent);background:rgba(79,142,247,.1)}
+.queue-btn .badge{float:right;font-weight:700;color:var(--accent);font-size:.82rem}
+.queue-btn .label{font-size:.78rem;font-weight:600}
+.queue-btn .sub{font-size:.66rem;color:var(--muted);margin-top:2px}
+.center{display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.sheet-tabs{display:flex;gap:4px;padding:6px 12px;border-bottom:1px solid var(--border);background:var(--surface);flex-wrap:wrap}
+.stab{padding:4px 10px;border-radius:6px;font-size:.72rem;border:1px solid transparent;cursor:pointer;color:var(--muted)}
+.stab.active{background:var(--surface3);color:var(--text);border-color:var(--border)}
+.kpi-row{display:flex;gap:8px;padding:8px 12px;flex-wrap:wrap;background:var(--bg);border-bottom:1px solid var(--border)}
+.kpi{background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:7px 11px;min-width:90px}
+.kpi .l{font-size:.6rem;color:var(--muted);text-transform:uppercase;letter-spacing:.4px}
+.kpi .v{font-size:1.1rem;font-weight:700;margin-top:1px}
+.toolbar{display:flex;gap:6px;padding:8px 12px;border-bottom:1px solid var(--border);flex-wrap:wrap;align-items:center;background:var(--surface)}
+.toolbar input,.toolbar select{background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:5px 9px;font-size:.76rem}
+.toolbar input[type=text]{min-width:180px;flex:1}
+.toggle{background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:4px 9px;font-size:.7rem;cursor:pointer;color:var(--muted)}
+.toggle:hover{border-color:var(--accent);color:var(--text)}
+.toggle.on{background:rgba(79,142,247,.14);border-color:var(--accent);color:var(--accent)}
+.table-wrap{flex:1;overflow:auto}
+table{width:100%;border-collapse:collapse;font-size:.76rem}
+th{position:sticky;top:0;background:var(--surface2);text-align:left;padding:7px 9px;color:var(--muted);font-size:.64rem;text-transform:uppercase;cursor:pointer;z-index:2;border-bottom:1px solid var(--border);white-space:nowrap;user-select:none}
+td{padding:6px 9px;border-bottom:1px solid rgba(42,53,68,.55);vertical-align:top;cursor:pointer}
+tr:hover td{background:var(--row-hover)}
+tr.sel td{background:var(--selected)}
+tr.closed td{opacity:.55}
+.st{display:inline-block;padding:2px 7px;border-radius:4px;font-size:.64rem;font-weight:700}
+.st-open{background:rgba(139,149,173,.18);color:var(--muted)}
+.st-progress{background:rgba(79,142,247,.18);color:var(--accent)}
+.st-blocked{background:rgba(239,68,68,.14);color:var(--danger)}
+.st-ready{background:rgba(245,158,11,.14);color:var(--warn)}
+.st-closed{background:rgba(34,197,94,.14);color:var(--ok)}
+.pri-high{color:var(--danger);font-weight:700}
+.pri-med{color:var(--warn)}
+.var-pos{color:var(--warn);font-weight:700}
+.var-neg{color:var(--danger);font-weight:700}
+.var-zero{color:var(--ok);font-weight:700}
+.pill{display:inline-block;padding:1px 6px;border-radius:4px;font-size:.6rem;font-weight:600;margin:1px;white-space:nowrap}
+.pill-variance{background:rgba(245,158,11,.14);color:var(--warn)}
+.pill-quarantine{background:rgba(168,85,247,.16);color:var(--purple)}
+.pill-migration{background:rgba(6,182,212,.14);color:var(--cyan)}
+.pill-metrc_issue{background:rgba(239,68,68,.14);color:var(--danger)}
+.pill-rf_cart{background:rgba(249,115,22,.14);color:var(--orange)}
+.pill-ghost{background:rgba(239,68,68,.12);color:var(--danger)}
+.pill-orphan{background:rgba(245,158,11,.12);color:var(--warn)}
+.pill-notes,.pill-note_alert{background:rgba(52,211,153,.12);color:var(--note)}
+.pill-sku_dup{background:rgba(124,92,240,.14);color:var(--accent2)}
+.pill-lowconf{background:rgba(245,158,11,.12);color:var(--warn)}
+.copy-btn{background:none;border:1px solid var(--border);color:var(--muted);border-radius:4px;padding:1px 5px;font-size:.58rem;cursor:pointer;margin-left:4px}
+.copy-btn:hover{color:var(--accent);border-color:var(--accent)}
+.copy-btn.copied{color:var(--ok);border-color:var(--ok)}
+.detail{border-left:1px solid var(--border);background:var(--surface);display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.detail-h{padding:12px 14px;border-bottom:1px solid var(--border);background:var(--surface2);flex:0 0 auto}
+.detail-b{padding:12px 14px;flex:1 1 auto;overflow-y:auto;min-height:0}
+.section{margin-bottom:14px}
+.section-title{font-size:.64rem;color:var(--muted);text-transform:uppercase;letter-spacing:.5px;margin-bottom:7px;font-weight:600}
+.fld{margin-bottom:8px}
+.fld .fl{font-size:.6rem;color:var(--muted);text-transform:uppercase;letter-spacing:.4px;margin-bottom:2px}
+.fld .fv{font-size:.82rem;word-break:break-all;line-height:1.4}
+.fld .fv.big{font-size:1.4rem;font-weight:800}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.grid3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
+.checklist label{display:flex;gap:7px;align-items:flex-start;font-size:.78rem;margin-bottom:7px;cursor:pointer}
+.checklist input{margin-top:3px}
+textarea.findings{width:100%;min-height:80px;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:9px;resize:vertical;font-size:.78rem;line-height:1.45}
+select.status-sel{width:100%;padding:7px;background:var(--bg);border:1px solid var(--border);border-radius:6px;margin-bottom:8px}
+.closure-bar{padding:10px 14px;border-top:1px solid var(--border);background:var(--surface2);flex:0 0 auto}
+.closure-bar .hint{font-size:.7rem;color:var(--muted);margin-bottom:6px}
+.progress-ring{height:5px;background:var(--border);border-radius:3px;overflow:hidden;margin:8px 0}
+.progress-ring>div{height:100%;background:var(--ok);transition:width .2s}
+.related-item{font-size:.74rem;padding:6px 8px;border:1px solid var(--border);border-radius:6px;margin-bottom:5px;cursor:pointer}
+.related-item:hover{border-color:var(--accent)}
+.empty{padding:40px 20px;text-align:center;color:var(--muted)}
+.empty h2{color:var(--text);font-size:.95rem;margin-bottom:6px}
+.pager{display:flex;align-items:center;justify-content:space-between;padding:7px 12px;border-top:1px solid var(--border);background:var(--surface);font-size:.72rem;color:var(--muted);flex-wrap:wrap;gap:6px}
+.pager-btns{display:flex;gap:4px}
+.pager-btns button{padding:4px 9px}
+mark{background:rgba(79,142,247,.35);color:inherit;border-radius:2px}
+.toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%) translateY(80px);background:var(--surface3);border:1px solid var(--border);padding:9px 16px;border-radius:8px;font-size:.78rem;z-index:200;opacity:0;transition:all .25s;pointer-events:none;box-shadow:var(--shadow)}
+.toast.show{transform:translateX(-50%) translateY(0);opacity:1}
+body.compact td{padding:3px 7px}body.compact th{padding:4px 7px}
+.view-panel{display:none;flex-direction:column;min-height:0;overflow:hidden;height:100%}
+.view-panel.active{display:flex}
+.dash{padding:16px;overflow-y:auto}
+.dash-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px;margin-bottom:16px}
+.dash-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:14px}
+.dash-card .l{font-size:.65rem;color:var(--muted);text-transform:uppercase;letter-spacing:.4px}
+.dash-card .v{font-size:1.5rem;font-weight:700;margin-top:4px}
+.chart-row{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:16px}
+@media(max-width:900px){.chart-row{grid-template-columns:1fr}}
+.chart-box{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:14px}
+.chart-box.wide{grid-column:1/-1}
+.chart-box h3{font-size:.82rem;margin-bottom:10px}
+.chart-wrap{position:relative;height:240px}
+.group-card{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin:8px 12px;cursor:pointer}
+.group-card:hover{border-color:var(--accent)}
+.group-card h4{font-size:.82rem;margin-bottom:4px}
+.group-card .meta{font-size:.7rem;color:var(--muted)}
+.modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:100;display:none;align-items:center;justify-content:center;padding:16px}
+.modal-overlay.show{display:flex}
+.modal{background:var(--surface);border:1px solid var(--border);border-radius:12px;width:min(1100px,100%);max-height:92vh;display:grid;grid-template-rows:auto 1fr;box-shadow:var(--shadow)}
+.modal-h{padding:12px 16px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:10px}
+.modal-b{display:grid;grid-template-columns:1fr 320px;min-height:0;overflow:hidden}
+@media(max-width:800px){.modal-b{grid-template-columns:1fr}}
+#lineageGraph{width:100%;height:100%;min-height:360px;cursor:grab;background:var(--bg)}
+#lineageGraph.panning{cursor:grabbing}
+.lineage-side{border-left:1px solid var(--border);padding:12px;overflow-y:auto;font-size:.78rem}
+.lineage-form{padding:12px;border-bottom:1px solid var(--border);display:grid;gap:8px}
+.lineage-form input,.lineage-form textarea{background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:7px;font-size:.76rem}
+.lineage-form textarea{min-height:120px;resize:vertical}
+.diff-banner{background:rgba(245,158,11,.12);border-bottom:1px solid rgba(245,158,11,.3);padding:7px 14px;font-size:.74rem;color:var(--warn)}
+.kbd{font-family:var(--mono);font-size:.65rem;background:var(--surface3);border:1px solid var(--border);border-radius:4px;padding:1px 5px}
+.shortcuts{position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:150;display:none;align-items:center;justify-content:center}
+.shortcuts.show{display:flex}
+.shortcuts-box{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:20px;max-width:480px;width:100%}
+.shortcuts-box h3{margin-bottom:12px}
+.shortcuts-box table{font-size:.78rem;width:100%}
+.shortcuts-box td{padding:4px 0}
+.pick-q{background:rgba(168,85,247,.18);color:var(--purple);padding:1px 6px;border-radius:4px;font-size:.64rem;font-weight:700}
+.pick-n{background:rgba(245,158,11,.14);color:var(--warn);padding:1px 6px;border-radius:4px;font-size:.64rem;font-weight:700}
+.link{color:var(--accent);text-decoration:underline;cursor:pointer}
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    
+    
+    <div class="brand">
+      <div class="logo">N</div>
+      <div>
+        <h1>Inventory Investigation Platform</h1>
+        <p>Nabis ROC · METRC + InfoPlus discrepancy resolution</p>
+      </div>
+    </div>
+    <label class="load-zone" id="loadZone">
+      <input type="file" id="fileInput" accept=".xlsx,.xls,.csv" hidden>
+      <span id="loadLabel">Drop workbook or click · .xlsx / .csv</span>
+    </label>
+    <input class="inp" id="auditorName" placeholder="Your name (audit trail)" style="width:150px">
+    <div class="top-actions">
+      <button class="btn" id="btnImportSession" title="Import investigation session JSON">Import session</button>
+      <input type="file" id="sessionInput" accept=".json" hidden>
+      <button class="btn" id="btnExportSession">Export session</button>
+      <button class="btn" id="btnExportCSV">Export CSV</button>
+      <button class="btn" id="btnExportOpen">Copy open cases</button>
+      <button class="btn" id="btnShortcuts" title="Keyboard shortcuts">?</button>
+      <button class="btn" id="btnTheme" title="Toggle theme">Theme</button>
+    </div>
+  </header>
+  <div id="diffBanner" class="diff-banner" style="display:none"></div>
+  <nav class="view-tabs" id="viewTabs">
+    <button class="vtab active" data-view="investigate">Investigate</button>
+    <button class="vtab" data-view="dashboard">Dashboard</button>
+    <button class="vtab" data-view="locations">By Location</button>
+    <button class="vtab" data-view="skus">By SKU</button>
+  </nav>
+  
+  <div class="view-panel active" id="viewInvestigate">
+    <div class="main">
+      <aside class="sidebar">
+        <h3>Queues</h3>
+        <button class="queue-btn active" data-queue="needs"><span class="badge" id="qNeeds">0</span><div class="label">Needs investigation</div><div class="sub">Auto-flagged · not started</div></button>
+        <button class="queue-btn" data-queue="progress"><span class="badge" id="qProgress">0</span><div class="label">In progress</div><div class="sub">Actively being worked</div></button>
+        <button class="queue-btn" data-queue="blocked"><span class="badge" id="qBlocked">0</span><div class="label">Blocked</div><div class="sub">Waiting on info</div></button>
+        <button class="queue-btn" data-queue="ready"><span class="badge" id="qReady">0</span><div class="label">Ready to close</div><div class="sub">Checklist complete</div></button>
+        <button class="queue-btn" data-queue="closed"><span class="badge" id="qClosed">0</span><div class="label">Closed</div><div class="sub">Investigation sealed</div></button>
+        <button class="queue-btn" data-queue="all"><span class="badge" id="qAll">0</span><div class="label">All records</div><div class="sub">Full sheet view</div></button>
+        <h3 style="margin-top:14px">Sheet progress</h3>
+        <div id="sheetProgress" style="font-size:.72rem;color:var(--muted);line-height:1.5"></div>
+        <h3 style="margin-top:14px">Tips</h3>
+        <div style="font-size:.68rem;color:var(--muted);line-height:1.5"><span class="kbd">/</span> search · <span class="kbd">j</span>/<span class="kbd">k</span> navigate · <span class="kbd">?</span> shortcuts</div>
+      </aside>
+      <section class="center">
+        <div class="sheet-tabs" id="sheetTabs"></div>
+        
+        <div class="kpi-row" id="kpiRow"></div>
+        <div class="toolbar">
+          <input type="text" id="search" placeholder="Search SKU, batch, tag, location, notes…  ( / )">
+          <select id="filterLocation"><option value="">All locations</option></select>
+          <select id="filterProduct"><option value="">All products</option></select>
+          <select id="filterFlag"><option value="">All flags</option></select>
+          <button class="btn" id="btnGroupSku">Group SKU</button>
+          <button class="btn" id="btnDensity">Compact</button>
+          <button class="btn" id="btnBulkBlock">Bulk block</button>
+          <button class="btn" id="btnClearFilters">Clear</button>
+        </div>
+        <div class="toolbar" style="padding-top:0;border-top:none">
+          <span style="font-size:.64rem;color:var(--muted);text-transform:uppercase">Focus:</span>
+          <button class="toggle" data-mode="variance">Variance</button>
+          <button class="toggle" data-mode="quarantine">Quarantine</button>
+          <button class="toggle" data-mode="migration">Migration</button>
+          <button class="toggle" data-mode="metrc_issue">METRC issue</button>
+          <button class="toggle" data-mode="ghost">Ghost</button>
+          <button class="toggle" data-mode="notes">Notes</button>
+          <button class="toggle" data-mode="note_locations">Note locations</button>
+          <button class="toggle" data-mode="lowconf">Low-conf METRC</button>
+          <button class="toggle" data-mode="sku_dup">SKU dup</button>
+        </div>
+        <div class="table-wrap">
+          <div class="empty" id="emptyState">
+            <h2>Load your inventory workbook</h2>
+            <p>Export from InfoPlus / PICC migration log (.xlsx) and drop it above.</p>
+          </div>
+          <table id="mainTable" style="display:none">
+            <thead><tr>
+              <th data-sort="priority">Pri</th><th data-sort="status">Status</th><th data-sort="address">Location</th>
+              <th data-sort="product">Product</th><th data-sort="batch">Batch</th><th data-sort="qty">On-hand</th>
+              <th data-sort="physical">Physical</th><th data-sort="pick">Pick</th><th data-sort="metrc">METRC</th>
+              <th data-sort="variance">Var</th><th data-sort="date">Recv</th><th data-sort="tag">Tag</th>
+              <th data-sort="sku">SKU</th><th>Flags</th><th data-sort="notes">Notes</th>
+            </tr></thead>
+            <tbody id="tbody"></tbody>
+          </table>
+        </div>
+        <div class="pager" id="pager" style="display:none">
+          <span id="pageInfo">—</span>
+          <div class="pager-btns">
+            <button class="btn" id="pagePrev">Prev</button>
+            <button class="btn" id="pageNext">Next</button>
+            <select id="pageSize" class="inp"><option value="50">50</option><option value="100" selected>100</option><option value="250">250</option><option value="99999">All</option></select>
+          </div>
+        </div>
+      </section>
+      <aside class="detail" id="detailPanel">
+        <div class="detail-h">
+          <div style="font-weight:700;font-size:.88rem" id="detailTitle">Select a record</div>
+          <div style="font-size:.7rem;color:var(--muted);margin-top:3px" id="detailSub"></div>
+        </div>
+        <div class="detail-b" id="detailBody"><p style="color:var(--muted);font-size:.78rem">Pick a row to investigate.</p></div>
+        <div class="closure-bar" id="closureBar" style="display:none">
+          <div class="hint" id="closureHint"></div>
+          <div class="progress-ring"><div id="checkProgress" style="width:0%"></div></div>
+          <button class="btn primary" id="btnCloseCase" disabled>Close investigation</button>
+        </div>
+      </aside>
+    </div>
+  </div>
+  <div class="view-panel" id="viewDashboard"><div class="dash" id="dashContent"><div class="empty"><h2>Dashboard</h2><p>Load a workbook to see KPIs and charts.</p></div></div></div>
+  <div class="view-panel" id="viewLocations"><div class="dash" id="locContent"></div></div>
+  <div class="view-panel" id="viewSkus"><div class="dash" id="skuContent"></div></div>
+</div>
+<div class="modal-overlay" id="lineageModal">
+  <div class="modal">
+    <div class="modal-h">
+      <strong>METRC Lineage Explorer</strong>
+      <span style="flex:1"></span>
+      <button class="btn" id="lineageSample">Sample</button>
+      <button class="btn" id="lineageBuild">Build graph</button>
+      <button class="btn" id="lineageClose">Close</button>
+    </div>
+    <div class="lineage-form" id="lineageForm">
+      <div class="grid2">
+        <input id="lTag" placeholder="Focus METRC tag (UID)" class="mono">
+        <input id="lItem" placeholder="Item description">
+        <input id="lSrc" placeholder="Source package (optional)" class="mono">
+        <input id="lQty" placeholder="On-hand qty">
+      </div>
+      <textarea id="lHistory" placeholder="Paste METRC package history from METRC portal…"></textarea>
+    </div>
+    <div class="modal-b">
+      <div style="position:relative;min-height:360px">
+        <svg id="lineageGraph" xmlns="http://www.w3.org/2000/svg"></svg>
+      </div>
+      
+      <div class="lineage-side" id="lineageSide"><p style="color:var(--muted)">Build lineage from pasted METRC history.</p></div>
+    </div>
+  </div>
+</div>
+<div class="shortcuts" id="shortcutsModal">
+  <div class="shortcuts-box">
+    <h3>Keyboard shortcuts</h3>
+    <table>
+      <tr><td><span class="kbd">/</span></td><td>Focus search</td></tr>
+      <tr><td><span class="kbd">j</span> / <span class="kbd">k</span></td><td>Next / previous row</td></tr>
+      <tr><td><span class="kbd">Enter</span></td><td>Open selected row</td></tr>
+      <tr><td><span class="kbd">c</span></td><td>Copy METRC tag</td></tr>
+      <tr><td><span class="kbd">l</span></td><td>Open METRC lineage</td></tr>
+      <tr><td><span class="kbd">?</span></td><td>This help</td></tr>
+      <tr><td><span class="kbd">Esc</span></td><td>Close modals</td></tr>
+    </table>
+    <button class="btn" style="margin-top:14px" id="shortcutsClose">Close</button>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>

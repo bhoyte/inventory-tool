@@ -1,0 +1,1238 @@
+/* Nabis Inventory Investigation Platform */
+(function () {
+  'use strict';
+
+  var SESSION_KEY = 'nabis_inv_platform_v2';
+  var SETTINGS_KEY = 'nabis_inv_settings_v1';
+  var workbook = { sheets: {}, sheetNames: [], fileName: '' };
+  var activeSheet = '';
+  var activeQueue = 'needs';
+  var activeView = 'investigate';
+  var filtered = [];
+  var pageRows = [];
+  var selectedKey = null;
+  var sortCol = 'priority';
+  var sortDir = -1;
+  var groupBySku = false;
+  var currentPage = 1;
+  var pageSize = 100;
+  var investigatorModes = {};
+  var cases = loadCases();
+  var settings = loadSettings();
+  var skuAddressMap = {};
+  var lastSnapshot = {};
+  var importDiff = null;
+  var charts = {};
+  var lineage = { model: null, selected: null, view: { tx: 0, ty: 0, scale: 1 } };
+
+  var SCHEMA_MAP = {
+    picc: {
+      lob: ['lob'], qty: ['current quantity'], pick: ['outstanding pick quantity'],
+      address: ['address'], sku: ['sku'], date: ['received date'], tag: ['product id tag'],
+      desc: ['item description'], metrc: ['metrc amount'], batch: ['item batch'],
+      notes: ['invetsigation notes', 'investigation notes']
+    },
+    standard: {
+      qty: ['current quantity'], address: ['warehouse location', 'address'], sku: ['sku'],
+      tag: ['product id tag'], desc: ['item description'], metrc: ['metrc amount', 'metric'], asn: ['asn']
+    },
+    bloom: {
+      lob: ['warehouse'], qty: ['current quantity'], address: ['warehouse location'], sku: ['sku'],
+      date: ['received date'], tag: ['product id tag'], desc: ['item description'], metrc: ['metrc amount']
+    },
+    acreage: {
+      receiptId: ['item receipt location id'], asn: ['asn'], lob: ['lob'], warehouse: ['warehouse'],
+      qty: ['current quantity'], address: ['warehouse location'], sku: ['sku'], date: ['received date'],
+      tag: ['product id tag'], desc: ['item description'], metrc: ['metric', 'metrc amount']
+    }
+  };
+
+  function $(id) { return document.getElementById(id); }
+
+  function loadCases() {
+    try { return JSON.parse(localStorage.getItem(SESSION_KEY) || '{}'); } catch (e) { return {}; }
+  }
+  function saveCases() {
+    try { localStorage.setItem(SESSION_KEY, JSON.stringify(cases)); } catch (e) { toast('Could not save session'); }
+  }
+  function loadSettings() {
+    try {
+      var s = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}');
+      if (s.theme) document.documentElement.setAttribute('data-theme', s.theme);
+      if (s.auditor && $('auditorName')) $('auditorName').value = s.auditor;
+      if (s.pageSize && $('pageSize')) { pageSize = s.pageSize; $('pageSize').value = String(pageSize); }
+      return s;
+    } catch (e) { return {}; }
+  }
+  function saveSettings() {
+    settings.auditor = $('auditorName').value;
+    settings.theme = document.documentElement.getAttribute('data-theme');
+    settings.pageSize = pageSize;
+    try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (e) {}
+  }
+  function auditor() { return ($('auditorName').value || '').trim(); }
+  function toast(msg) {
+    var el = $('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toast._t);
+    toast._t = setTimeout(function () { el.classList.remove('show'); }, 2400);
+  }
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+  function hilite(text, q) {
+    var safe = esc(text);
+    if (!q) return safe;
+    try {
+      var re = new RegExp('(' + q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'gi');
+      return safe.replace(re, '<mark>$1</mark>');
+    } catch (e) { return safe; }
+  }
+  function copyText(btn, text) {
+    var done = function () {
+      if (!btn) return;
+      var prev = btn.textContent;
+      btn.textContent = 'copied';
+      btn.classList.add('copied');
+      setTimeout(function () { btn.textContent = prev; btn.classList.remove('copied'); }, 1200);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, function () { fallbackCopy(text); done(); });
+    } else { fallbackCopy(text); done(); }
+  }
+  function fallbackCopy(text) {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.cssText = 'position:fixed;opacity:0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); } catch (e) {}
+    document.body.removeChild(ta);
+  }
+  function copyBtn(val) { return '<button class="copy-btn" data-copy="' + esc(val) + '">copy</button>'; }
+  function normHeader(h) { return String(h || '').trim().toLowerCase(); }
+  function detectSchema(headers) {
+    var h = headers.map(normHeader);
+    if (h.indexOf('invetsigation notes') >= 0 || h.indexOf('outstanding pick quantity') >= 0) return 'picc';
+    if (h.indexOf('item receipt location id') >= 0) return 'acreage';
+    if (h.indexOf('warehouse') >= 0 && h.indexOf('warehouse location') >= 0 && h.indexOf('lob') < 0) return 'bloom';
+    return 'standard';
+  }
+  function parseNum(v) {
+    if (v == null || v === '') return null;
+    var n = parseFloat(String(v).replace(/,/g, ''));
+    return isNaN(n) ? null : n;
+  }
+  function parseMetrc(v) {
+    if (!v) return null;
+    var text = String(v).replace(/,/g, '').trim();
+    var nums = text.match(/-?\d+(?:\.\d+)?/g);
+    if (!nums || !nums.length) return null;
+    if (text.indexOf('+') >= 0) return nums.reduce(function (s, n) { return s + parseFloat(n); }, 0);
+    return parseFloat(nums[0]);
+  }
+  function parseNotes(notes) {
+    var out = { locations: [], tags: [], qtys: [] };
+    if (!notes) return out;
+    var locRe = /\b[A-Z]{2}\d{2}-\d{2}-\d{2}-\d{2}\b/g;
+    var tagRe = /\b1A\d{18,}\b/g;
+    var qtyRe = /(\d+)\s*units?\b/gi;
+    var m;
+    while ((m = locRe.exec(notes))) if (out.locations.indexOf(m[0]) < 0) out.locations.push(m[0]);
+    while ((m = tagRe.exec(notes))) if (out.tags.indexOf(m[0]) < 0) out.tags.push(m[0]);
+    while ((m = qtyRe.exec(notes))) if (out.qtys.indexOf(m[1]) < 0) out.qtys.push(m[1]);
+    return out;
+  }
+  function stableKey(r) { return [r.sheet, r.address, r.sku, r.batch, r.tag, r.date].join('|'); }
+
+  function mapRow(raw, headers, schemaKey, sheetName) {
+    var hmap = {};
+    headers.forEach(function (hdr, i) { hmap[normHeader(hdr)] = i; });
+    var schema = SCHEMA_MAP[schemaKey] || SCHEMA_MAP.standard;
+    function get(keys) {
+      for (var i = 0; i < keys.length; i++) {
+        var idx = hmap[keys[i]];
+        if (idx !== undefined && raw[idx] !== undefined && String(raw[idx]).trim() !== '') return String(raw[idx]).trim();
+      }
+      return '';
+    }
+    var qty = parseNum(get(schema.qty || ['current quantity']));
+    var metrcRaw = get(schema.metrc || []);
+    var sku = get(schema.sku || ['sku']);
+    if (!sku) return null;
+    return {
+      sheet: sheetName, lob: get(schema.lob || []) || sheetName, qty: qty,
+      pick: get(schema.pick || []), address: get(schema.address || []), sku: sku,
+      date: get(schema.date || []), tag: get(schema.tag || []), desc: get(schema.desc || []),
+      metrcRaw: metrcRaw, metrc: parseMetrc(metrcRaw), batch: get(schema.batch || []),
+      notes: get(schema.notes || []), asn: get(schema.asn || []), warehouse: get(schema.warehouse || []),
+      receiptId: get(schema.receiptId || []), key: ''
+    };
+  }
+
+  function buildSkuMap() {
+    skuAddressMap = {};
+    allRows().forEach(function (r) {
+      if (!skuAddressMap[r.sku]) skuAddressMap[r.sku] = {};
+      if (r.address) skuAddressMap[r.sku][r.address] = 1;
+    });
+  }
+
+  function zoneFromAddress(addr) {
+    if (!addr) return 'Other';
+    var a = addr.toUpperCase();
+    if (a.indexOf('ROC MIGRATION') >= 0 || a.indexOf('ROC INVESTIGATION') >= 0) return 'ROC Migration';
+    if (a.indexOf('RF CART') === 0) return 'RF Cart';
+    if (a.indexOf('13-01') === 0) return 'Quarantine';
+    if (a.indexOf('12-') === 0) return 'Aisle 12';
+    if (a.indexOf('13-') === 0) return 'Aisle 13';
+    if (a.indexOf('05-') === 0 || a.indexOf('11-') === 0) return 'Aisle 05/11';
+    if (a.indexOf('01-') === 0 || a.indexOf('02-') === 0) return 'Overstock';
+    return 'Other';
+  }
+
+  function calcPriority(r) {
+    var p = 0;
+    if (r.varianceMismatch) p += Math.min(50, Math.abs(r.variance || 0) / 10);
+    if (r.noteDiscrepancy) p += 25;
+    if (r.isGhost) p += 30;
+    if (r.isQuarantine) p += 20;
+    if (r.isMigration) p += 15;
+    if (r.isRFIssue) p += 15;
+    if (r.skuDup) p += 10;
+    if (r.metrcConfidence === 'low' && r.varianceMismatch) p += 10;
+    return Math.round(p);
+  }
+
+  function defaultChecklist(r) {
+    var items = [
+      { id: 'verified_location', text: 'Verified location in WMS / floor', done: false },
+      { id: 'verified_qty', text: 'Verified on-hand quantity in InfoPlus', done: false },
+      { id: 'verified_metrc', text: 'Verified METRC amount (or documented N/A)', done: false }
+    ];
+    if (r.varianceMismatch) items.push({ id: 'explained_variance', text: 'Variance explained or escalated', done: false });
+    if (r.hasNotes) items.push({ id: 'reviewed_notes', text: 'Investigation notes reviewed', done: false });
+    if (r.isMigration || r.isQuarantine) items.push({ id: 'special_handling', text: 'Special location handling confirmed', done: false });
+    if (r.noteInsights.locations.length) items.push({ id: 'traced_locations', text: 'Referenced locations in notes traced', done: false });
+    if (r.isGhost) items.push({ id: 'physical_search', text: 'Physical search completed for ghost inventory', done: false });
+    return items;
+  }
+
+  function ensureCase(r) {
+    var prev = lastSnapshot[r.key];
+    if (!cases[r.key]) {
+      cases[r.key] = {
+        status: r.autoInvestigate ? 'open' : 'closed', findings: '', physical: null,
+        checklist: defaultChecklist(r),
+        history: [{ at: new Date().toISOString(), action: 'Case opened (auto-flagged)', by: auditor() }],
+        closedAt: null
+      };
+      if (!r.autoInvestigate) cases[r.key].status = 'closed';
+    } else if (!cases[r.key].checklist || !cases[r.key].checklist.length) {
+      cases[r.key].checklist = defaultChecklist(r);
+    } else if (prev && cases[r.key].status === 'closed' && (prev.qty !== r.qty || prev.metrc !== r.metrc)) {
+      cases[r.key].status = 'open';
+      logAction(cases[r.key], 'Reopened — quantities changed on re-import', auditor());
+    }
+  }
+
+  function applyCaseToRow(r) {
+    var c = cases[r.key];
+    if (!c) return;
+    r.status = c.status;
+    r.findings = c.findings || '';
+    r.physical = c.physical;
+    r.checklist = c.checklist;
+    r.closedAt = c.closedAt;
+    r.checkDone = c.checklist.filter(function (x) { return x.done; }).length;
+    r.checkTotal = c.checklist.length;
+    r.readyToClose = canClose(c, r);
+    r.physicalDelta = (r.physical !== null && r.physical !== '' && r.qty !== null) ? r.physical - r.qty : null;
+  }
+
+  function canClose(c) {
+    if (!c.findings || c.findings.trim().length < 12) return false;
+    return c.checklist.every(function (x) { return x.done; });
+  }
+
+  function logAction(c, action, by) {
+    c.history = c.history || [];
+    c.history.push({ at: new Date().toISOString(), action: action, by: by || '' });
+  }
+
+  function enrichRow(r) {
+    r.key = stableKey(r);
+    var addrU = (r.address || '').toUpperCase();
+    var nlow = (r.notes || '').toLowerCase();
+    r.variance = (r.qty !== null && r.metrc !== null) ? r.qty - r.metrc : null;
+    r.varianceMismatch = r.variance !== null && Math.abs(r.variance) > 0;
+    r.metrcConfidence = r.metrc !== null ? (r.metrcRaw && /[a-zA-Z(]/.test(r.metrcRaw) ? 'low' : 'high') : 'none';
+    r.isQuarantine = addrU.indexOf('13-01-02-01') >= 0 || /quar?intine/.test((r.pick || '').toLowerCase());
+    r.isMigration = r.address === 'ROC MIGRATION' || addrU.indexOf('ROC INVESTIGATION') >= 0 || addrU.indexOf('ROC MIGRATION') >= 0;
+    r.isRFIssue = addrU.indexOf('METRIC ISSUES') >= 0;
+    r.isRFCart = addrU.indexOf('RF CART') === 0 && !r.isRFIssue;
+    r.hasNotes = (r.notes || '').length > 0;
+    r.noteDiscrepancy = /over|unable to locate|missing|investigation|on hand|holds|relocated|shares same src|ghost|not physical|undercount/.test(nlow);
+    r.isGhost = r.noteDiscrepancy && /unable to locate|missing|not physical|ghost|can't find|cannot find/.test(nlow);
+    r.isOrphan = /found at|relocated from|moved to|physical at/.test(nlow);
+    r.noteInsights = parseNotes(r.notes);
+    r.product = (r.desc || '').split('|')[0].trim() || '—';
+    r.skuDup = skuAddressMap[r.sku] && Object.keys(skuAddressMap[r.sku]).length > 1;
+    r.flags = [];
+    if (r.varianceMismatch) r.flags.push('variance');
+    if (r.isQuarantine) r.flags.push('quarantine');
+    if (r.isMigration) r.flags.push('migration');
+    if (r.isRFIssue) r.flags.push('metrc_issue');
+    if (r.isRFCart) r.flags.push('rf_cart');
+    if (r.hasNotes) r.flags.push('notes');
+    if (r.noteDiscrepancy) r.flags.push('note_alert');
+    if (r.isGhost) r.flags.push('ghost');
+    if (r.isOrphan) r.flags.push('orphan');
+    if (r.skuDup) r.flags.push('sku_dup');
+    if (r.metrcConfidence === 'low') r.flags.push('lowconf');
+    r.autoInvestigate = r.flags.some(function (f) { return f !== 'notes'; }) || r.varianceMismatch;
+    r.priority = calcPriority(r);
+    r.zone = zoneFromAddress(r.address);
+    ensureCase(r);
+    applyCaseToRow(r);
+  }
+
+  function allRows() {
+    var out = [];
+    workbook.sheetNames.forEach(function (s) { (workbook.sheets[s] || []).forEach(function (r) { out.push(r); }); });
+    return out;
+  }
+  function activeRows() { return workbook.sheets[activeSheet] || []; }
+
+  function loadSnapshot() {
+    try { lastSnapshot = JSON.parse(localStorage.getItem(SESSION_KEY + '_snap') || '{}'); } catch (e) { lastSnapshot = {}; }
+  }
+  function snapshotWorkbook() {
+    var snap = {};
+    allRows().forEach(function (r) { snap[r.key] = { qty: r.qty, metrc: r.metrc, variance: r.variance }; });
+    try { localStorage.setItem(SESSION_KEY + '_snap', JSON.stringify(snap)); } catch (e) {}
+    lastSnapshot = snap;
+  }
+  function computeImportDiff() {
+    var newFlags = 0, changed = 0, reopened = 0;
+    allRows().forEach(function (r) {
+      var prev = lastSnapshot[r.key];
+      if (!prev && r.autoInvestigate) newFlags++;
+      if (prev && (prev.qty !== r.qty || prev.metrc !== r.metrc)) changed++;
+    });
+    var banner = $('diffBanner');
+    if (newFlags || changed) {
+      banner.style.display = '';
+      banner.textContent = 'Re-import: ' + newFlags + ' new flagged rows · ' + changed + ' quantity changes detected';
+    } else banner.style.display = 'none';
+  }
+
+  function parseWorkbook(buf, name) {
+    loadSnapshot();
+    var wb = XLSX.read(buf, { type: 'array', cellDates: false });
+    workbook.sheets = {};
+    workbook.sheetNames = wb.SheetNames;
+    workbook.fileName = name;
+    wb.SheetNames.forEach(function (sname) {
+      var arr = XLSX.utils.sheet_to_json(wb.Sheets[sname], { header: 1, defval: '' });
+      if (!arr.length) { workbook.sheets[sname] = []; return; }
+      var headers = arr[0].map(String);
+      var schema = detectSchema(headers);
+      var rows = [];
+      for (var i = 1; i < arr.length; i++) {
+        if (!arr[i] || !arr[i].some(function (c) { return String(c).trim(); })) continue;
+        var mapped = mapRow(arr[i], headers, schema, sname);
+        if (mapped) rows.push(mapped);
+      }
+      workbook.sheets[sname] = rows;
+    });
+    buildSkuMap();
+    workbook.sheetNames.forEach(function (s) { (workbook.sheets[s] || []).forEach(enrichRow); });
+    saveCases();
+    computeImportDiff();
+    snapshotWorkbook();
+    if (!activeSheet || !workbook.sheets[activeSheet]) activeSheet = workbook.sheetNames[0] || '';
+    $('loadZone').classList.add('loaded');
+    $('loadLabel').textContent = name + ' · ' + workbook.sheetNames.length + ' sheets · ' + allRows().length + ' records';
+    renderTabs();
+    applyQueue();
+    renderSheetProgress();
+    refreshActiveView();
+    toast('Loaded ' + allRows().length + ' records');
+  }
+
+  function handleFile(file) {
+    if (!file) return;
+    var reader = new FileReader();
+    if (file.name.toLowerCase().endsWith('.csv')) {
+      reader.onload = function (e) {
+        var wb = XLSX.read(e.target.result, { type: 'string' });
+        var arr = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '' });
+        workbook.sheetNames = ['PICC'];
+        workbook.sheets = { PICC: [] };
+        var headers = arr[0];
+        for (var i = 1; i < arr.length; i++) {
+          var m = mapRow(arr[i], headers, detectSchema(headers), 'PICC');
+          if (m) workbook.sheets.PICC.push(m);
+        }
+        workbook.fileName = file.name;
+        buildSkuMap();
+        workbook.sheets.PICC.forEach(enrichRow);
+        saveCases();
+        snapshotWorkbook();
+        activeSheet = 'PICC';
+        $('loadZone').classList.add('loaded');
+        $('loadLabel').textContent = file.name + ' · ' + workbook.sheets.PICC.length + ' records';
+        renderTabs();
+        applyQueue();
+        renderSheetProgress();
+        refreshActiveView();
+        toast('Loaded CSV');
+      };
+      reader.readAsText(file);
+      return;
+    }
+    reader.onload = function (e) { parseWorkbook(e.target.result, file.name); };
+    reader.readAsArrayBuffer(file);
+  }
+
+  function statusLabel(s) {
+    return { open: 'Open', in_progress: 'In progress', blocked: 'Blocked', ready: 'Ready', closed: 'Closed' }[s] || s;
+  }
+  function statusClass(s) {
+    if (s === 'closed') return 'st-closed';
+    if (s === 'in_progress') return 'st-progress';
+    if (s === 'blocked') return 'st-blocked';
+    if (s === 'ready') return 'st-ready';
+    return 'st-open';
+  }
+  function pickBadge(pick) {
+    if (!pick) return '<span style="color:var(--muted);font-size:.68rem">—</span>';
+    var v = String(pick).toLowerCase().trim();
+    if (v === 'quarintine' || v === 'quarantine') return '<span class="pick-q">QUAR</span>';
+    var n = parseInt(v, 10);
+    if (!isNaN(n)) return '<span class="pick-n">⚑ ' + n + '</span>';
+    return '<span style="font-size:.68rem;color:var(--warn)">' + esc(pick) + '</span>';
+  }
+  function fmtVar(v) {
+    if (v === null) return '—';
+    return (v > 0 ? '+' : '') + v.toLocaleString();
+  }
+
+  function renderTabs() {
+    var el = $('sheetTabs');
+    el.innerHTML = workbook.sheetNames.map(function (name) {
+      var cnt = (workbook.sheets[name] || []).length;
+      var closed = (workbook.sheets[name] || []).filter(function (r) { return r.status === 'closed'; }).length;
+      return '<button class="stab' + (name === activeSheet ? ' active' : '') + '" data-sheet="' + esc(name) + '">' +
+        esc(name) + ' <span style="opacity:.7">(' + closed + '/' + cnt + ')</span></button>';
+    }).join('');
+    el.querySelectorAll('.stab').forEach(function (btn) {
+      btn.onclick = function () {
+        activeSheet = btn.getAttribute('data-sheet');
+        renderTabs();
+        applyQueue();
+        renderSheetProgress();
+      };
+    });
+  }
+
+  function renderSheetProgress() {
+    $('sheetProgress').innerHTML = workbook.sheetNames.map(function (name) {
+      var rows = workbook.sheets[name] || [];
+      var flagged = rows.filter(function (r) { return r.autoInvestigate; }).length;
+      var closed = rows.filter(function (r) { return r.status === 'closed'; }).length;
+      var pct = flagged ? Math.round(closed / flagged * 100) : 100;
+      return '<div><strong>' + esc(name) + '</strong>: ' + closed + '/' + flagged + ' closed (' + pct + '%)</div>';
+    }).join('');
+  }
+
+  function applyQueue() {
+    var rows = activeRows().slice();
+    rows.forEach(applyCaseToRow);
+    if (activeQueue === 'needs') filtered = rows.filter(function (r) { return r.autoInvestigate && r.status === 'open'; });
+    else if (activeQueue === 'progress') filtered = rows.filter(function (r) { return r.status === 'in_progress'; });
+    else if (activeQueue === 'blocked') filtered = rows.filter(function (r) { return r.status === 'blocked'; });
+    else if (activeQueue === 'ready') filtered = rows.filter(function (r) { return r.readyToClose && r.status !== 'closed'; });
+    else if (activeQueue === 'closed') filtered = rows.filter(function (r) { return r.status === 'closed'; });
+    else filtered = rows;
+
+    var q = $('search').value.trim().toLowerCase();
+    var flagF = $('filterFlag').value;
+    var locF = $('filterLocation').value;
+    var prodF = $('filterProduct').value;
+    if (flagF) filtered = filtered.filter(function (r) { return r.flags.indexOf(flagF) >= 0; });
+    if (locF) filtered = filtered.filter(function (r) { return r.address === locF; });
+    if (prodF) filtered = filtered.filter(function (r) { return r.product === prodF; });
+
+    var modes = Object.keys(investigatorModes).filter(function (m) { return investigatorModes[m]; });
+    if (modes.length) {
+      filtered = filtered.filter(function (r) {
+        return modes.every(function (m) {
+          if (m === 'variance') return r.varianceMismatch;
+          if (m === 'quarantine') return r.isQuarantine;
+          if (m === 'migration') return r.isMigration;
+          if (m === 'metrc_issue') return r.isRFIssue;
+          if (m === 'ghost') return r.isGhost;
+          if (m === 'notes') return r.hasNotes;
+          if (m === 'note_locations') return r.noteInsights.locations.length > 0;
+          if (m === 'lowconf') return r.metrcConfidence === 'low';
+          if (m === 'sku_dup') return r.skuDup;
+          return true;
+        });
+      });
+    }
+    if (q) {
+      filtered = filtered.filter(function (r) {
+        return [r.address, r.sku, r.tag, r.desc, r.notes, r.batch, r.findings, r.metrcRaw, r.date].join(' ').toLowerCase().indexOf(q) >= 0;
+      });
+    }
+
+    filtered.sort(function (a, b) {
+      if (groupBySku && a.sku !== b.sku) return a.sku < b.sku ? -1 : 1;
+      var av, bv;
+      if (sortCol === 'priority') { av = a.priority; bv = b.priority; }
+      else if (sortCol === 'status') { av = a.status; bv = b.status; }
+      else if (sortCol === 'variance') { av = a.variance == null ? -1e9 : a.variance; bv = b.variance == null ? -1e9 : b.variance; }
+      else if (sortCol === 'physical') { av = a.physical == null ? -1e9 : a.physical; bv = b.physical == null ? -1e9 : b.physical; }
+      else if (sortCol === 'qty' || sortCol === 'metrc') { av = a[sortCol] || 0; bv = b[sortCol] || 0; }
+      else { av = String(a[sortCol] || '').toLowerCase(); bv = String(b[sortCol] || '').toLowerCase(); }
+      if (av < bv) return -sortDir;
+      if (av > bv) return sortDir;
+      return 0;
+    });
+
+    currentPage = 1;
+    updateQueueCounts(rows);
+    renderKpis(rows);
+    populateFilters(rows);
+    renderTable();
+  }
+
+  function populateFilters(rows) {
+    var locSel = $('filterLocation');
+    var prodSel = $('filterProduct');
+    var curLoc = locSel.value, curProd = prodSel.value;
+    var locs = {}, prods = {}, flags = {};
+    activeRows().forEach(function (r) {
+      if (r.address) locs[r.address] = 1;
+      if (r.product) prods[r.product] = 1;
+      r.flags.forEach(function (f) { flags[f] = 1; });
+    });
+    locSel.innerHTML = '<option value="">All locations</option>' + Object.keys(locs).sort().map(function (l) {
+      return '<option value="' + esc(l) + '">' + esc(l) + '</option>';
+    }).join('');
+    prodSel.innerHTML = '<option value="">All products</option>' + Object.keys(prods).sort().map(function (p) {
+      return '<option value="' + esc(p) + '">' + esc(p) + '</option>';
+    }).join('');
+    $('filterFlag').innerHTML = '<option value="">All flags</option>' + Object.keys(flags).sort().map(function (f) {
+      return '<option value="' + f + '">' + f + '</option>';
+    }).join('');
+    locSel.value = curLoc;
+    prodSel.value = curProd;
+  }
+
+  function updateQueueCounts(rows) {
+    $('qNeeds').textContent = rows.filter(function (r) { return r.autoInvestigate && r.status === 'open'; }).length;
+    $('qProgress').textContent = rows.filter(function (r) { return r.status === 'in_progress'; }).length;
+    $('qBlocked').textContent = rows.filter(function (r) { return r.status === 'blocked'; }).length;
+    $('qReady').textContent = rows.filter(function (r) { return r.readyToClose && r.status !== 'closed'; }).length;
+    $('qClosed').textContent = rows.filter(function (r) { return r.status === 'closed'; }).length;
+    $('qAll').textContent = rows.length;
+  }
+
+  function renderKpis(rows) {
+    var flagged = rows.filter(function (r) { return r.autoInvestigate; });
+    var closed = flagged.filter(function (r) { return r.status === 'closed'; }).length;
+    var open = flagged.length - closed;
+    var varM = rows.filter(function (r) { return r.varianceMismatch; }).length;
+    var ghost = rows.filter(function (r) { return r.isGhost; }).length;
+    $('kpiRow').innerHTML =
+      '<div class="kpi"><div class="l">Flagged</div><div class="v">' + flagged.length + '</div></div>' +
+      '<div class="kpi"><div class="l">Open</div><div class="v" style="color:var(--warn)">' + open + '</div></div>' +
+      '<div class="kpi"><div class="l">Closed</div><div class="v" style="color:var(--ok)">' + closed + '</div></div>' +
+      '<div class="kpi"><div class="l">Closure</div><div class="v">' + (flagged.length ? Math.round(closed / flagged.length * 100) : 0) + '%</div></div>' +
+      '<div class="kpi"><div class="l">Variance</div><div class="v">' + varM + '</div></div>' +
+      '<div class="kpi"><div class="l">Ghost signals</div><div class="v" style="color:var(--danger)">' + ghost + '</div></div>' +
+      '<div class="kpi"><div class="l">Showing</div><div class="v" style="font-size:.9rem">' + filtered.length + '</div></div>';
+  }
+
+  function renderTable() {
+    var empty = $('emptyState');
+    var table = $('mainTable');
+    var pager = $('pager');
+    if (!workbook.sheetNames.length) {
+      empty.style.display = '';
+      table.style.display = 'none';
+      pager.style.display = 'none';
+      return;
+    }
+    empty.style.display = 'none';
+    table.style.display = '';
+    pager.style.display = '';
+    var pages = Math.max(1, Math.ceil(filtered.length / pageSize));
+    if (currentPage > pages) currentPage = pages;
+    pageRows = filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize);
+    $('pageInfo').textContent = 'Page ' + currentPage + ' of ' + pages + ' · ' + filtered.length + ' rows';
+    var q = $('search').value.trim();
+    var prevSku = null;
+    var tbody = $('tbody');
+    tbody.innerHTML = pageRows.map(function (r) {
+      var pri = r.priority >= 40 ? 'pri-high' : (r.priority >= 20 ? 'pri-med' : '');
+      var vcls = r.variance > 0 ? 'var-pos' : (r.variance < 0 ? 'var-neg' : 'var-zero');
+      var groupBorder = (groupBySku && r.sku !== prevSku) ? 'border-top:2px solid var(--accent2);' : '';
+      prevSku = r.sku;
+      var flagPills = r.flags.map(function (f) { return '<span class="pill pill-' + f + '">' + f.replace(/_/g, ' ') + '</span>'; }).join('');
+      var phys = r.physical !== null && r.physical !== '' ? r.physical : '—';
+      return '<tr class="' + (r.key === selectedKey ? 'sel' : '') + (r.status === 'closed' ? ' closed' : '') + '" style="' + groupBorder + '" data-key="' + esc(r.key) + '">' +
+        '<td class="' + pri + '" style="text-align:right;font-weight:700">' + r.priority + '</td>' +
+        '<td><span class="st ' + statusClass(r.status) + '">' + statusLabel(r.status) + '</span></td>' +
+        '<td class="mono" style="font-size:.7rem">' + hilite(r.address, q) + '</td>' +
+        '<td title="' + esc(r.desc) + '">' + hilite(r.product, q) + '</td>' +
+        '<td class="mono" style="font-size:.68rem">' + hilite(r.batch || '—', q) + '</td>' +
+        '<td style="text-align:right;font-weight:700">' + (r.qty != null ? r.qty.toLocaleString() : '—') + '</td>' +
+        '<td style="text-align:right;color:var(--cyan)">' + phys + '</td>' +
+        '<td>' + pickBadge(r.pick) + '</td>' +
+        '<td class="mono" style="font-size:.7rem" title="' + esc(r.metrcRaw) + '">' + (r.metrcRaw ? hilite(r.metrcRaw, q) : '—') + '</td>' +
+        '<td class="' + vcls + '" style="text-align:right">' + fmtVar(r.variance) + '</td>' +
+        '<td style="font-size:.68rem">' + esc(r.date || '—') + '</td>' +
+        '<td class="mono" style="font-size:.65rem">' + (r.tag ? hilite(r.tag, q) : '—') + '</td>' +
+        '<td class="mono" style="font-size:.65rem">' + hilite(r.sku, q) + '</td>' +
+        '<td>' + (flagPills || '—') + '</td>' +
+        '<td style="max-width:200px;font-size:.7rem;color:var(--note)">' + (r.notes ? '<span title="' + esc(r.notes) + '">' + hilite(r.notes.slice(0, 80), q) + (r.notes.length > 80 ? '…' : '') + '</span>' : '—') + '</td></tr>';
+    }).join('');
+    tbody.querySelectorAll('tr').forEach(function (tr) {
+      tr.onclick = function () { openDetail(tr.getAttribute('data-key')); };
+    });
+  }
+
+  function findRow(key) {
+    var rows = activeRows();
+    for (var i = 0; i < rows.length; i++) if (rows[i].key === key) return rows[i];
+    return null;
+  }
+
+  function findRelated(r) {
+    return activeRows().filter(function (x) {
+      if (x.key === r.key) return false;
+      if (x.sku === r.sku) return true;
+      if (r.batch && x.batch === r.batch) return true;
+      if (r.tag && x.tag === r.tag) return true;
+      return false;
+    }).slice(0, 8);
+  }
+
+  function openDetail(key) {
+    selectedKey = key;
+    var r = findRow(key);
+    if (!r) return;
+    var c = cases[r.key];
+    $('detailPanel').classList.add('open');
+    $('detailTitle').textContent = r.product;
+    $('detailSub').textContent = r.sheet + ' · ' + r.address + (r.batch ? ' · ' + r.batch : '');
+    $('closureBar').style.display = '';
+
+    var related = findRelated(r);
+    var relatedHtml = related.length ? '<div class="section"><div class="section-title">Related records</div>' +
+      related.map(function (x) {
+        return '<div class="related-item" data-key="' + esc(x.key) + '"><strong>' + esc(x.address) + '</strong> · ' + esc(x.product) +
+          '<div class="meta">Qty ' + (x.qty != null ? x.qty : '—') + ' · Var ' + fmtVar(x.variance) + ' · ' + statusLabel(x.status) + '</div></div>';
+      }).join('') + '</div>' : '';
+
+    var insightHtml = '';
+    if (r.noteInsights.locations.length || r.noteInsights.tags.length) {
+      insightHtml = '<div class="section"><div class="section-title">Note intelligence</div>';
+      if (r.noteInsights.locations.length) insightHtml += '<div style="font-size:.76rem;margin-bottom:4px">Locations: ' + r.noteInsights.locations.map(function (l) {
+        return '<span class="link jump-loc" data-loc="' + esc(l) + '">' + esc(l) + '</span>';
+      }).join(', ') + '</div>';
+      if (r.noteInsights.tags.length) insightHtml += '<div style="font-size:.76rem">Tags: ' + r.noteInsights.tags.map(function (t) {
+        return '<span class="mono">' + esc(t) + '</span>';
+      }).join(', ') + '</div></div>';
+    }
+
+    var checklistHtml = c.checklist.map(function (item, idx) {
+      return '<label><input type="checkbox" data-ci="' + idx + '"' + (item.done ? ' checked' : '') + '> ' + esc(item.text) + '</label>';
+    }).join('');
+
+    var recon =
+      '<div class="section"><div class="section-title">Reconciliation</div><div class="grid3">' +
+      '<div class="fld"><div class="fl">On-hand (InfoPlus)</div><div class="fv big">' + (r.qty != null ? r.qty.toLocaleString() : 'n/a') + '</div></div>' +
+      '<div class="fld"><div class="fl">METRC</div><div class="fv big" style="color:var(--metrc)">' + (r.metrc != null ? r.metrc.toLocaleString() : 'n/a') + '</div></div>' +
+      '<div class="fld"><div class="fl">Variance</div><div class="fv big">' + fmtVar(r.variance) + '</div></div></div>' +
+      '<div class="fld" style="margin-top:8px"><div class="fl">Physical count (floor)</div>' +
+      '<input type="number" id="physicalInput" class="inp" style="width:100%" placeholder="Enter physical count" value="' + (r.physical != null && r.physical !== '' ? r.physical : '') + '">' +
+      (r.physicalDelta != null ? '<div style="font-size:.72rem;color:var(--muted);margin-top:4px">Physical vs on-hand: ' + (r.physicalDelta > 0 ? '+' : '') + r.physicalDelta + '</div>' : '') +
+      '</div></div>';
+
+    $('detailBody').innerHTML =
+      '<div class="section">' + r.flags.map(function (f) { return '<span class="pill pill-' + f + '">' + f + '</span>'; }).join(' ') + '</div>' +
+      recon +
+      '<div class="section"><div class="section-title">Identity</div>' +
+      '<div class="fld"><div class="fl">METRC Tag</div><div class="fv mono">' + (r.tag ? esc(r.tag) + copyBtn(r.tag) : '—') + ' <button class="btn" id="btnLineage" style="margin-top:6px">Trace in METRC</button></div></div>' +
+      '<div class="fld"><div class="fl">SKU</div><div class="fv mono">' + esc(r.sku) + copyBtn(r.sku) + '</div></div>' +
+      '<div class="fld"><div class="fl">Batch</div><div class="fv mono">' + esc(r.batch || '—') + '</div></div>' +
+      '<div class="fld"><div class="fl">Notes</div><div class="fv" style="font-size:.76rem;color:var(--note)">' + esc(r.notes || '—') + '</div></div></div>' +
+      insightHtml + relatedHtml +
+      '<div class="section"><div class="section-title">Investigation</div>' +
+      '<select class="status-sel" id="statusSel">' +
+      ['open', 'in_progress', 'blocked', 'ready', 'closed'].map(function (s) {
+        return '<option value="' + s + '"' + (r.status === s ? ' selected' : '') + '>' + statusLabel(s) + '</option>';
+      }).join('') + '</select>' +
+      '<div class="section-title">Closure checklist</div><div class="checklist" id="checklist">' + checklistHtml + '</div>' +
+      '<div class="section-title" style="margin-top:10px">Findings</div>' +
+      '<textarea class="findings" id="findingsBox" placeholder="Document what you verified, root cause, and resolution…">' + esc(c.findings || '') + '</textarea>' +
+      '<button class="btn" id="btnMarkReady" style="margin-top:8px;width:100%">Mark checklist complete</button></div>' +
+      '<div class="section"><div class="section-title">History</div><ul class="history" style="padding:0">' +
+      (c.history || []).slice().reverse().slice(0, 12).map(function (h) {
+        return '<li>' + new Date(h.at).toLocaleString() + ' — ' + esc(h.action) + (h.by ? ' <em>(' + esc(h.by) + ')</em>' : '') + '</li>';
+      }).join('') + '</ul></div>';
+
+    bindDetailEvents(r, c);
+    updateClosureUI(r);
+    renderTable();
+  }
+
+  function bindDetailEvents(r, c) {
+    $('physicalInput').onchange = function () {
+      var v = this.value.trim();
+      c.physical = v === '' ? null : parseNum(v);
+      logAction(c, 'Physical count set to ' + (c.physical != null ? c.physical : 'cleared'), auditor());
+      saveCases();
+      applyCaseToRow(r);
+      openDetail(r.key);
+    };
+    $('statusSel').onchange = function () {
+      var v = this.value;
+      if (v === 'closed' && !canClose(c)) { alert('Complete checklist and findings (12+ chars) before closing.'); this.value = r.status; return; }
+      c.status = v;
+      if (v === 'closed') c.closedAt = new Date().toISOString();
+      logAction(c, 'Status → ' + statusLabel(v), auditor());
+      saveCases();
+      applyCaseToRow(r);
+      applyQueue();
+      updateClosureUI(r);
+      renderTabs();
+      renderSheetProgress();
+    };
+    $('findingsBox').oninput = function () {
+      c.findings = this.value;
+      saveCases();
+      applyCaseToRow(r);
+      updateClosureUI(r);
+    };
+    document.querySelectorAll('#checklist input').forEach(function (cb) {
+      cb.onchange = function () {
+        var idx = parseInt(this.getAttribute('data-ci'), 10);
+        c.checklist[idx].done = this.checked;
+        logAction(c, (this.checked ? 'Checked: ' : 'Unchecked: ') + c.checklist[idx].text, auditor());
+        saveCases();
+        applyCaseToRow(r);
+        updateClosureUI(r);
+        renderTable();
+      };
+    });
+    $('btnMarkReady').onclick = function () {
+      c.checklist.forEach(function (x) { x.done = true; });
+      logAction(c, 'Checklist marked complete', auditor());
+      saveCases();
+      applyCaseToRow(r);
+      updateClosureUI(r);
+      openDetail(r.key);
+    };
+    $('btnCloseCase').onclick = function () {
+      if (!canClose(c)) return;
+      c.status = 'closed';
+      c.closedAt = new Date().toISOString();
+      logAction(c, 'Investigation closed', auditor());
+      saveCases();
+      applyCaseToRow(r);
+      applyQueue();
+      renderTabs();
+      renderSheetProgress();
+      toast('Case closed');
+    };
+    var bl = $('btnLineage');
+    if (bl) bl.onclick = function () { openLineageModal(r); };
+    document.querySelectorAll('.related-item').forEach(function (el) {
+      el.onclick = function () { openDetail(el.getAttribute('data-key')); };
+    });
+    document.querySelectorAll('.jump-loc').forEach(function (el) {
+      el.onclick = function (e) {
+        e.stopPropagation();
+        $('filterLocation').value = el.getAttribute('data-loc');
+        applyQueue();
+        toast('Filtered to ' + el.getAttribute('data-loc'));
+      };
+    });
+    document.querySelectorAll('.copy-btn').forEach(function (b) {
+      b.onclick = function (e) { e.stopPropagation(); copyText(b, b.getAttribute('data-copy')); };
+    });
+  }
+
+  function updateClosureUI(r) {
+    var c = cases[r.key];
+    var done = c.checklist.filter(function (x) { return x.done; }).length;
+    var total = c.checklist.length;
+    $('checkProgress').style.width = (total ? Math.round(done / total * 100) : 0) + '%';
+    var hints = [];
+    if ((c.findings || '').trim().length < 12) hints.push('Findings need at least 12 characters.');
+    if (done < total) hints.push((total - done) + ' checklist item(s) remaining.');
+    $('closureHint').textContent = hints.length ? hints.join(' ') : 'Ready to close — document and seal this investigation.';
+    $('btnCloseCase').disabled = !canClose(c) || r.status === 'closed';
+  }
+
+  function refreshActiveView() {
+    if (activeView === 'dashboard') renderDashboard();
+    else if (activeView === 'locations') renderLocationView();
+    else if (activeView === 'skus') renderSkuView();
+  }
+
+  function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+
+  function renderDashboard() {
+    var el = $('dashContent');
+    var rows = allRows();
+    if (!rows.length) { el.innerHTML = '<div class="empty"><h2>Dashboard</h2><p>Load a workbook first.</p></div>'; return; }
+    var flagged = rows.filter(function (r) { return r.autoInvestigate; });
+    var closed = flagged.filter(function (r) { return r.status === 'closed'; }).length;
+    var variance = rows.filter(function (r) { return r.varianceMismatch; }).length;
+    var ghost = rows.filter(function (r) { return r.isGhost; }).length;
+    var migration = rows.filter(function (r) { return r.isMigration; }).length;
+    var nz = rows.filter(function (r) { return (r.qty || 0) > 0; });
+    var totalQty = nz.reduce(function (s, r) { return s + (r.qty || 0); }, 0);
+
+    el.innerHTML =
+      '<div class="dash-grid">' +
+      '<div class="dash-card"><div class="l">Total on-hand units</div><div class="v">' + totalQty.toLocaleString() + '</div></div>' +
+      '<div class="dash-card"><div class="l">Flagged investigations</div><div class="v" style="color:var(--warn)">' + flagged.length + '</div></div>' +
+      '<div class="dash-card"><div class="l">Closure rate</div><div class="v" style="color:var(--ok)">' + (flagged.length ? Math.round(closed / flagged.length * 100) : 0) + '%</div></div>' +
+      '<div class="dash-card"><div class="l">Variance rows</div><div class="v">' + variance + '</div></div>' +
+      '<div class="dash-card"><div class="l">Ghost signals</div><div class="v" style="color:var(--danger)">' + ghost + '</div></div>' +
+      '<div class="dash-card"><div class="l">Migration rows</div><div class="v" style="color:var(--cyan)">' + migration + '</div></div>' +
+      '</div>' +
+      '<div class="chart-row">' +
+      '<div class="chart-box"><h3>Inventory by zone</h3><div class="chart-wrap"><canvas id="chartZone"></canvas></div></div>' +
+      '<div class="chart-box"><h3>Investigations by status</h3><div class="chart-wrap"><canvas id="chartStatus"></canvas></div></div>' +
+      '<div class="chart-box wide"><h3>Variance distribution (top 15)</h3><div class="chart-wrap"><canvas id="chartVariance"></canvas></div></div>' +
+      '</div>';
+
+    var zones = {};
+    nz.forEach(function (r) { zones[r.zone] = (zones[r.zone] || 0) + (r.qty || 0); });
+    var statusCounts = { open: 0, in_progress: 0, blocked: 0, ready: 0, closed: 0 };
+    flagged.forEach(function (r) { if (statusCounts[r.status] !== undefined) statusCounts[r.status]++; });
+    var topVar = rows.filter(function (r) { return r.varianceMismatch; })
+      .sort(function (a, b) { return Math.abs(b.variance) - Math.abs(a.variance); }).slice(0, 15);
+
+    destroyCharts();
+    var pal = [cssVar('--accent'), cssVar('--metrc'), cssVar('--warn'), cssVar('--danger'), cssVar('--purple'), cssVar('--cyan')];
+    var tx = cssVar('--text'), mt = cssVar('--muted'), bd = cssVar('--border');
+
+    charts.zone = new Chart($('chartZone'), {
+      type: 'doughnut',
+      data: {
+        labels: Object.keys(zones),
+        datasets: [{ data: Object.values(zones), backgroundColor: pal, borderColor: bd, borderWidth: 1 }]
+      },
+      options: { plugins: { legend: { labels: { color: tx } } }, maintainAspectRatio: false }
+    });
+    charts.status = new Chart($('chartStatus'), {
+      type: 'bar',
+      data: {
+        labels: Object.keys(statusCounts).map(statusLabel),
+        datasets: [{ data: Object.values(statusCounts), backgroundColor: pal[0], borderRadius: 6 }]
+      },
+      options: {
+        plugins: { legend: { display: false } },
+        scales: { x: { ticks: { color: mt }, grid: { color: bd } }, y: { ticks: { color: mt }, grid: { color: bd } } },
+        maintainAspectRatio: false
+      }
+    });
+    charts.variance = new Chart($('chartVariance'), {
+      type: 'bar',
+      data: {
+        labels: topVar.map(function (r) { return (r.address || '').slice(0, 12); }),
+        datasets: [{ label: 'Variance', data: topVar.map(function (r) { return r.variance; }), backgroundColor: topVar.map(function (r) {
+          return r.variance > 0 ? cssVar('--warn') : cssVar('--danger');
+        }), borderRadius: 4 }]
+      },
+      options: {
+        indexAxis: 'y',
+        plugins: { legend: { display: false } },
+        scales: { x: { ticks: { color: mt }, grid: { color: bd } }, y: { ticks: { color: mt }, grid: { display: false } } },
+        maintainAspectRatio: false
+      }
+    });
+  }
+
+  function destroyCharts() {
+    Object.keys(charts).forEach(function (k) { if (charts[k]) charts[k].destroy(); });
+    charts = {};
+  }
+
+  function renderLocationView() {
+    var el = $('locContent');
+    var rows = allRows();
+    if (!rows.length) { el.innerHTML = '<div class="empty"><h2>By Location</h2><p>Load a workbook first.</p></div>'; return; }
+    var groups = {};
+    rows.forEach(function (r) {
+      var k = r.address || '(no location)';
+      if (!groups[k]) groups[k] = { rows: [], qty: 0, flagged: 0, variance: 0 };
+      groups[k].rows.push(r);
+      groups[k].qty += r.qty || 0;
+      if (r.autoInvestigate) groups[k].flagged++;
+      if (r.varianceMismatch) groups[k].variance++;
+    });
+    var sorted = Object.keys(groups).sort(function (a, b) { return groups[b].flagged - groups[a].flagged; });
+    el.innerHTML = '<div class="section-header" style="padding:0 4px 12px"><div><div class="section-title">Locations</div><div class="section-subtitle">' + sorted.length + ' locations · sorted by open investigations</div></div></div>' +
+      sorted.map(function (loc) {
+        var g = groups[loc];
+        return '<div class="group-card" data-loc="' + esc(loc) + '"><h4 class="mono">' + esc(loc) + '</h4>' +
+          '<div class="meta">' + g.rows.length + ' records · ' + g.qty.toLocaleString() + ' units · ' +
+          '<span style="color:var(--warn)">' + g.flagged + ' flagged</span> · ' +
+          '<span style="color:var(--danger)">' + g.variance + ' variance</span></div></div>';
+      }).join('');
+    el.querySelectorAll('.group-card').forEach(function (card) {
+      card.onclick = function () {
+        setView('investigate');
+        $('filterLocation').value = card.getAttribute('data-loc');
+        applyQueue();
+      };
+    });
+  }
+
+  function renderSkuView() {
+    var el = $('skuContent');
+    var rows = allRows();
+    if (!rows.length) { el.innerHTML = '<div class="empty"><h2>By SKU</h2><p>Load a workbook first.</p></div>'; return; }
+    var groups = {};
+    rows.forEach(function (r) {
+      if (!groups[r.sku]) groups[r.sku] = { product: r.product, rows: [], qty: 0, locs: {}, flagged: 0 };
+      var g = groups[r.sku];
+      g.rows.push(r);
+      g.qty += r.qty || 0;
+      if (r.address) g.locs[r.address] = 1;
+      if (r.autoInvestigate) g.flagged++;
+    });
+    var sorted = Object.keys(groups).sort(function (a, b) { return groups[b].flagged - groups[a].flagged; });
+    el.innerHTML = '<div style="padding:0 4px 12px;font-size:.82rem;color:var(--muted)">' + sorted.length + ' SKUs · sorted by flagged count</div>' +
+      sorted.slice(0, 200).map(function (sku) {
+        var g = groups[sku];
+        var locCount = Object.keys(g.locs).length;
+        return '<div class="group-card" data-sku="' + esc(sku) + '"><h4>' + esc(g.product) + '</h4>' +
+          '<div class="meta mono">' + esc(sku.slice(0, 18)) + '… · ' + g.rows.length + ' rows · ' + locCount + ' locs · ' +
+          g.qty.toLocaleString() + ' units · <span style="color:var(--warn)">' + g.flagged + ' flagged</span>' +
+          (locCount > 1 ? ' · <span style="color:var(--purple)">SKU split</span>' : '') + '</div></div>';
+      }).join('');
+    el.querySelectorAll('.group-card').forEach(function (card) {
+      card.onclick = function () {
+        setView('investigate');
+        $('search').value = card.getAttribute('data-sku');
+        applyQueue();
+      };
+    });
+  }
+
+  function setView(view) {
+    activeView = view;
+    document.querySelectorAll('.vtab').forEach(function (t) { t.classList.toggle('active', t.getAttribute('data-view') === view); });
+    document.querySelectorAll('.view-panel').forEach(function (p) { p.classList.remove('active'); });
+    $('view' + view.charAt(0).toUpperCase() + view.slice(1)).classList.add('active');
+    if (view === 'dashboard') renderDashboard();
+    if (view === 'locations') renderLocationView();
+    if (view === 'skus') renderSkuView();
+  }
+
+  /* METRC Lineage (simplified) */
+  function openLineageModal(r) {
+    $('lTag').value = r.tag || '';
+    $('lItem').value = r.product || '';
+    $('lQty').value = r.qty != null ? r.qty : '';
+    $('lHistory').value = cases[r.key] && cases[r.key].lineageHistory ? cases[r.key].lineageHistory : '';
+    $('lineageModal').classList.add('show');
+    if ($('lHistory').value) buildLineage();
+  }
+
+  function buildLineage() {
+    var tag = $('lTag').value.trim();
+    var item = $('lItem').value.trim();
+    var qty = parseNum($('lQty').value);
+    var history = $('lHistory').value;
+    if (!tag || !history) { toast('Tag and history required'); return; }
+    if (selectedKey && cases[selectedKey]) cases[selectedKey].lineageHistory = history;
+
+    var nodes = {}, edges = [], events = [];
+    nodes[tag] = { tag: tag, item: item || 'Focus package', qty: qty, role: 'Focus' };
+    var lines = history.split(/\n+/);
+    var reUsed = /Used\s+([\d,]+)\s+Each\s+for\s+Package\s+(\S+)/i;
+    var reAdjust = /adjusted by\s+(-?[\d,]+)\s+Each/i;
+    var rePack = /Packaged\s+([\d,]+)\s+Each/i;
+    var reDate = /(\d{1,2}\/\d{1,2}\/\d{4})/;
+    lines.forEach(function (line) {
+      var dateM = line.match(reDate);
+      var date = dateM ? dateM[1] : '';
+      var m;
+      if ((m = line.match(reUsed))) {
+        var child = m[2], cq = parseInt(m[1].replace(/,/g, ''), 10);
+        if (!nodes[child]) nodes[child] = { tag: child, item: 'Child package', qty: cq, role: 'Child' };
+        edges.push({ from: tag, to: child, qty: cq, date: date });
+        events.push({ date: date, desc: 'Split ' + cq + ' → ' + child.slice(-8) });
+      }
+      if ((m = line.match(reAdjust))) events.push({ date: date, desc: 'Adjusted ' + m[1] + ' ea' });
+      if ((m = line.match(rePack)) && !nodes[tag].packaged) nodes[tag].packaged = parseInt(m[1].replace(/,/g, ''), 10);
+    });
+
+    lineage.model = { focus: tag, nodes: nodes, edges: edges, events: events };
+    lineage.selected = tag;
+    renderLineageGraph();
+    $('lineageSide').innerHTML = '<div class="section-title">Timeline</div>' +
+      events.map(function (e) { return '<div style="margin-bottom:6px;font-size:.74rem"><strong>' + esc(e.date || '—') + '</strong> ' + esc(e.desc) + '</div>'; }).join('') +
+      '<div style="margin-top:12px;font-size:.72rem;color:var(--muted)">' + Object.keys(nodes).length + ' packages · ' + edges.length + ' splits</div>';
+    saveCases();
+    toast('Lineage built');
+  }
+
+  function renderLineageGraph() {
+    var svg = $('lineageGraph');
+    var m = lineage.model;
+    if (!m) return;
+    var NODE_W = 180, NODE_H = 56, GAP = 70;
+    var tags = Object.keys(m.nodes);
+    var w = Math.max(600, tags.length * (NODE_W + 20));
+    var h = 200 + m.edges.length * 20;
+    svg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
+    svg.innerHTML = '';
+    var positions = {};
+    tags.forEach(function (t, i) {
+      positions[t] = { x: 40 + i * (NODE_W + 24), y: m.focus === t ? 30 : 120 };
+    });
+    m.edges.forEach(function (e) {
+      var a = positions[e.from], b = positions[e.to];
+      if (!a || !b) return;
+      var path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      path.setAttribute('d', 'M' + (a.x + NODE_W / 2) + ',' + (a.y + NODE_H) + ' L' + (b.x + NODE_W / 2) + ',' + b.y);
+      path.setAttribute('stroke', cssVar('--accent'));
+      path.setAttribute('fill', 'none');
+      path.setAttribute('stroke-width', '2');
+      svg.appendChild(path);
+    });
+    tags.forEach(function (t) {
+      var n = m.nodes[t], p = positions[t];
+      var g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+      var rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+      rect.setAttribute('x', p.x); rect.setAttribute('y', p.y);
+      rect.setAttribute('width', NODE_W); rect.setAttribute('height', NODE_H);
+      rect.setAttribute('rx', '8');
+      rect.setAttribute('fill', t === m.focus ? 'rgba(34,201,122,.15)' : cssVar('--surface2'));
+      rect.setAttribute('stroke', t === m.focus ? cssVar('--metrc') : cssVar('--border'));
+      g.appendChild(rect);
+      var text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+      text.setAttribute('x', p.x + 10); text.setAttribute('y', p.y + 22);
+      text.setAttribute('fill', cssVar('--text')); text.setAttribute('font-size', '11');
+      text.textContent = (n.item || '').slice(0, 22);
+      g.appendChild(text);
+      var tagT = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+      tagT.setAttribute('x', p.x + 10); tagT.setAttribute('y', p.y + 42);
+      tagT.setAttribute('fill', cssVar('--muted')); tagT.setAttribute('font-size', '9');
+      tagT.textContent = '…' + t.slice(-12) + (n.qty ? ' · ' + n.qty + 'ea' : '');
+      g.appendChild(tagT);
+      svg.appendChild(g);
+    });
+  }
+
+  function exportCSV() {
+    var headers = ['Priority', 'Status', 'Location', 'Product', 'Batch', 'OnHand', 'Physical', 'METRC', 'Variance', 'Tag', 'SKU', 'Flags', 'Findings', 'Notes'];
+    var lines = [headers.join(',')];
+    filtered.forEach(function (r) {
+      var c = cases[r.key] || {};
+      lines.push([
+        r.priority, r.status, r.address, '"' + (r.product || '').replace(/"/g, '""') + '"', r.batch,
+        r.qty, r.physical, r.metrcRaw, r.variance, r.tag, r.sku,
+        '"' + r.flags.join(';') + '"', '"' + (c.findings || '').replace(/"/g, '""') + '"',
+        '"' + (r.notes || '').replace(/"/g, '""') + '"'
+      ].join(','));
+    });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/csv' }));
+    a.download = 'investigation_export_' + new Date().toISOString().slice(0, 10) + '.csv';
+    a.click();
+    toast('CSV exported');
+  }
+
+  function exportOpenCases() {
+    var lines = [];
+    allRows().forEach(function (r) {
+      if (r.status !== 'closed' && r.autoInvestigate) {
+        var c = cases[r.key];
+        lines.push('[' + r.sheet + '] ' + r.address + ' | ' + r.sku + ' | ' + statusLabel(r.status) +
+          ' | var:' + (r.variance != null ? r.variance : 'n/a') + ' | ' + ((c && c.findings) || '(no findings)'));
+      }
+    });
+    var text = lines.join('\n') || 'No open investigations.';
+    navigator.clipboard.writeText(text).then(function () { toast('Copied ' + lines.length + ' open cases'); });
+  }
+
+  function bulkBlockVisible() {
+    var n = 0;
+    pageRows.forEach(function (r) {
+      if (r.status === 'open' || r.status === 'in_progress') {
+        cases[r.key].status = 'blocked';
+        logAction(cases[r.key], 'Bulk blocked from queue view', auditor());
+        n++;
+      }
+    });
+    saveCases();
+    applyQueue();
+    toast('Blocked ' + n + ' visible rows');
+  }
+
+  function isTyping() {
+    var t = document.activeElement && document.activeElement.tagName;
+    return t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT';
+  }
+
+  function bindEvents() {
+    document.querySelectorAll('.queue-btn').forEach(function (btn) {
+      btn.onclick = function () {
+        document.querySelectorAll('.queue-btn').forEach(function (b) { b.classList.remove('active'); });
+        btn.classList.add('active');
+        activeQueue = btn.getAttribute('data-queue');
+        applyQueue();
+      };
+    });
+    document.querySelectorAll('.vtab').forEach(function (t) {
+      t.onclick = function () { setView(t.getAttribute('data-view')); };
+    });
+    $('search').oninput = applyQueue;
+    $('filterFlag').onchange = applyQueue;
+    $('filterLocation').onchange = applyQueue;
+    $('filterProduct').onchange = applyQueue;
+    $('btnGroupSku').onclick = function () {
+      groupBySku = !groupBySku;
+      this.classList.toggle('on', groupBySku);
+      applyQueue();
+    };
+    $('btnDensity').onclick = function () {
+      var c = document.body.classList.toggle('compact');
+      this.textContent = c ? 'Comfortable' : 'Compact';
+    };
+    $('btnBulkBlock').onclick = bulkBlockVisible;
+    $('btnClearFilters').onclick = function () {
+      $('search').value = '';
+      $('filterFlag').value = '';
+      $('filterLocation').value = '';
+      $('filterProduct').value = '';
+      investigatorModes = {};
+      document.querySelectorAll('.toggle[data-mode]').forEach(function (t) { t.classList.remove('on'); });
+      applyQueue();
+    };
+    document.querySelectorAll('.toggle[data-mode]').forEach(function (t) {
+      t.onclick = function () {
+        var m = t.getAttribute('data-mode');
+        investigatorModes[m] = !investigatorModes[m];
+        t.classList.toggle('on', investigatorModes[m]);
+        applyQueue();
+      };
+    });
+    document.querySelectorAll('th[data-sort]').forEach(function (th) {
+      th.onclick = function () {
+        var col = th.getAttribute('data-sort');
+        if (sortCol === col) sortDir = -sortDir; else { sortCol = col; sortDir = -1; }
+        applyQueue();
+      };
+    });
+    $('pagePrev').onclick = function () { if (currentPage > 1) { currentPage--; renderTable(); } };
+    $('pageNext').onclick = function () {
+      var pages = Math.max(1, Math.ceil(filtered.length / pageSize));
+      if (currentPage < pages) { currentPage++; renderTable(); }
+    };
+    $('pageSize').onchange = function () { pageSize = parseInt(this.value, 10); currentPage = 1; saveSettings(); renderTable(); };
+    $('auditorName').onchange = saveSettings;
+
+    var lz = $('loadZone'), fi = $('fileInput');
+    lz.onclick = function () { fi.click(); };
+    fi.onchange = function () { handleFile(fi.files[0]); fi.value = ''; };
+    lz.ondragover = function (e) { e.preventDefault(); lz.classList.add('drag'); };
+    lz.ondragleave = function () { lz.classList.remove('drag'); };
+    lz.ondrop = function (e) { e.preventDefault(); lz.classList.remove('drag'); if (e.dataTransfer.files[0]) handleFile(e.dataTransfer.files[0]); };
+
+    $('btnExportSession').onclick = function () {
+      var blob = new Blob([JSON.stringify({ cases: cases, exportedAt: new Date().toISOString(), auditor: auditor() }, null, 2)], { type: 'application/json' });
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'investigation_session_' + new Date().toISOString().slice(0, 10) + '.json';
+      a.click();
+    };
+    $('btnImportSession').onclick = function () { $('sessionInput').click(); };
+    $('sessionInput').onchange = function () {
+      var f = $('sessionInput').files[0];
+      if (!f) return;
+      var reader = new FileReader();
+      reader.onload = function (e) {
+        try {
+          var data = JSON.parse(e.target.result);
+          cases = data.cases || data;
+          saveCases();
+          applyQueue();
+          toast('Session imported');
+        } catch (err) { toast('Invalid session file'); }
+      };
+      reader.readAsText(f);
+    };
+    $('btnExportCSV').onclick = exportCSV;
+    $('btnExportOpen').onclick = exportOpenCases;
+    $('btnTheme').onclick = function () {
+      var next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', next);
+      saveSettings();
+      if (activeView === 'dashboard') renderDashboard();
+    };
+    $('btnShortcuts').onclick = function () { $('shortcutsModal').classList.add('show'); };
+    $('shortcutsClose').onclick = function () { $('shortcutsModal').classList.remove('show'); };
+    $('lineageClose').onclick = function () { $('lineageModal').classList.remove('show'); };
+    $('lineageBuild').onclick = buildLineage;
+    $('lineageSample').onclick = function () {
+      $('lTag').value = '1A41203000020DF000000724';
+      $('lItem').value = 'Sample — Live Reserve AIO';
+      $('lQty').value = '1085';
+      $('lHistory').value = 'Packaged 2,003 Each of Sample Product   04/21/2026\nadjusted by -50 Each Reason: Employee Trade Sample   05/15/2026\nUsed 40 Each for Package 1A4120300000641000205707   06/03/2026';
+    };
+
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') {
+        $('lineageModal').classList.remove('show');
+        $('shortcutsModal').classList.remove('show');
+        return;
+      }
+      if (e.key === '?' && !isTyping()) { e.preventDefault(); $('shortcutsModal').classList.toggle('show'); return; }
+      if (e.key === '/' && !isTyping()) { e.preventDefault(); $('search').focus(); return; }
+      if (!isTyping() && selectedKey && (e.key === 'j' || e.key === 'ArrowDown')) {
+        e.preventDefault();
+        var idx = pageRows.findIndex(function (r) { return r.key === selectedKey; });
+        if (idx < 0) idx = filtered.findIndex(function (r) { return r.key === selectedKey; });
+        var list = idx >= 0 && pageRows.length ? pageRows : filtered;
+        var i2 = list.findIndex(function (r) { return r.key === selectedKey; });
+        if (i2 >= 0 && i2 < list.length - 1) openDetail(list[i2 + 1].key);
+      }
+      if (!isTyping() && selectedKey && (e.key === 'k' || e.key === 'ArrowUp')) {
+        e.preventDefault();
+        var idx3 = pageRows.findIndex(function (r) { return r.key === selectedKey; });
+        var list2 = idx3 >= 0 && pageRows.length ? pageRows : filtered;
+        var i3 = list2.findIndex(function (r) { return r.key === selectedKey; });
+        if (i3 > 0) openDetail(list2[i3 - 1].key);
+      }
+      if (!isTyping() && e.key === 'l' && selectedKey) {
+        var r = findRow(selectedKey);
+        if (r) openLineageModal(r);
+      }
+      if (!isTyping() && e.key === 'c' && selectedKey) {
+        var row = findRow(selectedKey);
+        if (row && row.tag) copyText(null, row.tag);
+      }
+    });
+  }
+
+  loadSnapshot();
+  bindEvents();
+  applyQueue();
+})();
