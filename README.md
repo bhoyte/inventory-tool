@@ -29,6 +29,18 @@ You do **not** need one monolithic workbook. Build the picture over time:
 
 Use the **All sources** tab to search across every import at once. The sidebar **Data sources** list shows what you've loaded and when.
 
+## Photo evidence
+
+Attach photos to any investigation (bin labels, floor counts, METRC screens):
+
+- **Add photo** in the case detail panel, or drag-and-drop onto the drop zone
+- Photos are compressed and stored locally (IndexedDB) — not embedded in CSVs
+- Linked to cases and archived with **Impact** wins when you close
+- **Evidence package** export (ZIP) includes session + all photos for management or backup
+- **Import evidence** to restore on another machine
+
+CSV/XLSX imports remain spreadsheet-only; photos attach to investigation **cases**, not rows in the file.
+
 ## Impact & management reporting
 
 Closed investigations are **permanently archived** in the **Impact** tab — separate from live inventory data.

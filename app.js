@@ -647,6 +647,7 @@
       'All-time resolved: ' + stats.total,
       'Average days to resolve (YTD): ' + (stats.avgDays != null ? stats.avgDays.toFixed(1) : 'n/a'),
       'Variance units addressed (YTD): ' + Math.round(stats.varUnits).toLocaleString(),
+      'Cases with photo evidence (YTD): ' + stats.ytd.filter(function (w) { return (w.photoCount || 0) > 0; }).length,
       '',
       '--- By investigator (YTD) ---'
     ];
