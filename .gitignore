@@ -1,0 +1,32 @@
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+*.swo
+*~
+
+# Local env / secrets (never commit investigation exports with real data)
+.env
+.env.*
+*.local
+
+# Optional local session backups
+exports/
+backups/
+*.session.json
+evidence-packages/
+
+# Node (if you run the dev server)
+node_modules/
+npm-debug.log*
+
+# Python
+__pycache__/
+.venv/
+venv/

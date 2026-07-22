@@ -1,0 +1,16 @@
+{
+  "name": "inventory-tool",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Nabis ROC inventory investigation platform",
+  "scripts": {
+    "start": "python3 -m http.server 8080",
+    "serve": "python3 -m http.server 8080",
+    "test": "node --check app.js",
+    "open": "node --check app.js && echo 'Run: npm start — then open http://localhost:8080'"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bhoyte/inventory-tool.git"
+  }
+}

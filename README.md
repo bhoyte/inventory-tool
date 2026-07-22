@@ -2,13 +2,53 @@
 
 Unified **Inventory Investigation Platform** for Nabis ROC warehouse operations — METRC + InfoPlus discrepancy resolution.
 
+Static web app — no build step. Open `index.html` or run a local server (recommended).
+
 ## Quick start
 
-1. Open `index.html` in a browser (Chrome recommended).
-2. **Add files one at a time** — single CSVs, multiple CSVs, or a full workbook.
-3. For each import, choose how it should land (see below).
-4. Work investigations from the **Needs investigation** queue.
-5. Export session JSON to preserve case work between reloads.
+### Option A — local server (recommended)
+
+```bash
+git clone https://github.com/bhoyte/inventory-tool.git
+cd inventory-tool
+npm start
+```
+
+Open **http://localhost:8080** in Chrome.
+
+### Option B — open the file directly
+
+Double-click `index.html`. Some browsers restrict file uploads when opened as `file://`; use Option A if imports fail.
+
+### Daily workflow
+
+1. **Add files one at a time** — single CSVs, multiple CSVs, or a full workbook.
+2. For each import, choose how it should land (see below).
+3. Work investigations from the **Needs investigation** queue.
+4. Export session JSON (or an evidence package) to preserve work between reloads.
+
+## Development
+
+| Command | Purpose |
+|---------|---------|
+| `npm start` | Serve the app at http://localhost:8080 |
+| `npm test` | Syntax-check `app.js` |
+
+**Branching:** `main` is the stable branch. Use `cursor/<feature-name>-dcd1` for changes, then open a pull request.
+
+**CI:** GitHub Actions runs `node --check app.js` on every push/PR to `main`.
+
+**Repo hygiene:** Consider enabling [branch protection](https://docs.github.com/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches) on `main` (require PR reviews, block force-push).
+
+## Deployment
+
+The app is fully static. Options:
+
+- **Local / shared drive:** Copy the repo or run `npm start` on a warehouse machine.
+- **GitHub Pages** (if enabled on the repo): Settings → Pages → deploy from `main` / root → visit `https://<user>.github.io/inventory-tool/`.
+- **Internal hosting:** Drop `index.html`, `app.js`, and assets on any static file host.
+
+No server-side code or database — all data stays in the browser (`localStorage` + IndexedDB).
 
 ## Iterative multi-source import
 
