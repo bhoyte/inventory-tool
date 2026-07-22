@@ -8,6 +8,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
 <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
 <style>
@@ -194,6 +195,14 @@ body.compact td{padding:3px 7px}body.compact th{padding:4px 7px}
 .impact-hero p{font-size:.78rem;color:var(--muted)}
 .yoy-up{color:var(--ok);font-weight:700}
 .yoy-down{color:var(--danger);font-weight:700}
+.photo-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(88px,1fr));gap:8px;margin-top:8px}
+.photo-thumb{position:relative;aspect-ratio:1;border-radius:8px;overflow:hidden;border:1px solid var(--border);cursor:pointer;background:var(--surface2)}
+.photo-thumb img{width:100%;height:100%;object-fit:cover}
+.photo-thumb .del{position:absolute;top:4px;right:4px;width:22px;height:22px;border-radius:50%;background:rgba(0,0,0,.65);color:#fff;border:none;font-size:.75rem;cursor:pointer;line-height:1}
+.photo-drop{border:1px dashed var(--border);border-radius:8px;padding:12px;text-align:center;font-size:.74rem;color:var(--muted);margin-top:6px}
+.photo-drop:hover{border-color:var(--accent);color:var(--accent)}
+#lightboxImg{max-width:100%;max-height:75vh;display:block;margin:0 auto;border-radius:8px}
+.photo-badge{font-size:.68rem;color:var(--accent)}
 </style>
 </head>
 <body>
@@ -217,6 +226,9 @@ body.compact td{padding:3px 7px}body.compact th{padding:4px 7px}
       <button class="btn" id="btnClearData" title="Clear all imported data">Clear data</button>
       <button class="btn" id="btnImportSession" title="Import investigation session JSON">Import session</button>
       <input type="file" id="sessionInput" accept=".json" hidden>
+      <button class="btn" id="btnExportEvidence">Evidence package</button>
+      <input type="file" id="evidenceInput" accept=".zip" hidden>
+      <button class="btn" id="btnImportEvidence" title="Import evidence ZIP">Import evidence</button>
       <button class="btn" id="btnExportImpact">Impact report</button>
       <button class="btn" id="btnExportSession">Export session</button>
       <button class="btn" id="btnExportCSV">Export CSV</button>
@@ -316,8 +328,8 @@ body.compact td{padding:3px 7px}body.compact th{padding:4px 7px}
       </aside>
     </div>
   </div>
-  <motion style="display:contents"></motion><div class="view-panel" id="viewDashboard"><div class="dash" id="dashContent"><div class="empty"><h2>Dashboard</h2><p>Load a workbook to see KPIs and charts.</p></div></div></div>
-  <motion style="display:contents"></motion><div class="view-panel" id="viewImpact"><div class="dash" id="impactContent"></div></div>
+  <div class="view-panel" id="viewDashboard"><div class="dash" id="dashContent"><div class="empty"><h2>Dashboard</h2><p>Load a workbook to see KPIs and charts.</p></div></div></div>
+  <div class="view-panel" id="viewImpact"><div class="dash" id="impactContent"></div></div>
   <div class="view-panel" id="viewLocations"><div class="dash" id="locContent"></div></div>
   <div class="view-panel" id="viewSkus"><div class="dash" id="skuContent"></div></div>
 </div>
@@ -417,6 +429,20 @@ body.compact td{padding:3px 7px}body.compact th{padding:4px 7px}
   </div>
 </div>
 <div class="toast" id="toast"></div>
+<div class="modal-overlay" id="photoLightbox">
+  <div class="modal" style="max-width:920px">
+    <div class="modal-h">
+      <strong id="lightboxTitle">Photo evidence</strong>
+      <span style="flex:1"></span>
+      <button class="btn" id="lightboxDownload">Download</button>
+      <button class="btn" id="lightboxClose">Close</button>
+    </div>
+    <div style="padding:14px;text-align:center">
+      <img id="lightboxImg" alt="Evidence photo">
+      <div id="lightboxCaption" style="font-size:.78rem;color:var(--muted);margin-top:10px;text-align:left"></div>
+    </div>
+  </div>
+</div>
 <script src="app.js"></script>
 </body>
 </html>

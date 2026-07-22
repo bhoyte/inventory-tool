@@ -117,6 +117,289 @@
     }).join('');
   }
 
+  var PHOTO_DB = 'nabis_inv_photos_v1';
+  var photoDbPromise = null;
+  var lightboxPhoto = null;
+
+  function openPhotoDb() {
+    if (photoDbPromise) return photoDbPromise;
+    photoDbPromise = new Promise(function (resolve, reject) {
+      var req = indexedDB.open(PHOTO_DB, 1);
+      req.onupgradeneeded = function (e) {
+        var db = e.target.result;
+        if (!db.objectStoreNames.contains('photos')) {
+          var store = db.createObjectStore('photos', { keyPath: 'id' });
+          store.createIndex('caseKey', 'caseKey', { unique: false });
+        }
+      };
+      req.onsuccess = function (e) { resolve(e.target.result); };
+      req.onerror = function () { reject(req.error); };
+    });
+    return photoDbPromise;
+  }
+
+  function photoId() {
+    return 'ph_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+  }
+
+  function compressImage(file, maxDim, quality) {
+    maxDim = maxDim || 1600;
+    quality = quality || 0.82;
+    return new Promise(function (resolve, reject) {
+      var url = URL.createObjectURL(file);
+      var img = new Image();
+      img.onload = function () {
+        URL.revokeObjectURL(url);
+        var w = img.width, h = img.height;
+        if (w > maxDim || h > maxDim) {
+          if (w > h) { h = Math.round(h * maxDim / w); w = maxDim; }
+          else { w = Math.round(w * maxDim / h); h = maxDim; }
+        }
+        var canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+        canvas.toBlob(function (blob) {
+          if (blob) resolve(blob);
+          else reject(new Error('Compress failed'));
+        }, 'image/jpeg', quality);
+      };
+      img.onerror = reject;
+      img.src = url;
+    });
+  }
+
+  function dbPutPhoto(record) {
+    return openPhotoDb().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var tx = db.transaction('photos', 'readwrite');
+        tx.objectStore('photos').put(record);
+        tx.oncomplete = function () { resolve(record); };
+        tx.onerror = function () { reject(tx.error); };
+      });
+    });
+  }
+
+  function dbGetPhoto(id) {
+    return openPhotoDb().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var req = db.transaction('photos', 'readonly').objectStore('photos').get(id);
+        req.onsuccess = function () { resolve(req.result); };
+        req.onerror = function () { reject(req.error); };
+      });
+    });
+  }
+
+  function dbDeletePhoto(id) {
+    return openPhotoDb().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var tx = db.transaction('photos', 'readwrite');
+        tx.objectStore('photos').delete(id);
+        tx.oncomplete = function () { resolve(); };
+        tx.onerror = function () { reject(tx.error); };
+      });
+    });
+  }
+
+  function dbPhotosForCase(caseKey) {
+    return openPhotoDb().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var req = db.transaction('photos', 'readonly').objectStore('photos').index('caseKey').getAll(caseKey);
+        req.onsuccess = function () { resolve(req.result || []); };
+        req.onerror = function () { reject(req.error); };
+      });
+    });
+  }
+
+  function dbAllPhotos() {
+    return openPhotoDb().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var req = db.transaction('photos', 'readonly').objectStore('photos').getAll();
+        req.onsuccess = function () { resolve(req.result || []); };
+        req.onerror = function () { reject(req.error); };
+      });
+    });
+  }
+
+  function ensurePhotoIds(c) {
+    if (!c.photoIds) c.photoIds = [];
+    return c.photoIds;
+  }
+
+  function addPhotoToCase(caseKey, file, caption) {
+    return compressImage(file).then(function (blob) {
+      var id = photoId();
+      var record = {
+        id: id,
+        caseKey: caseKey,
+        blob: blob,
+        caption: caption || file.name || 'Evidence photo',
+        addedAt: new Date().toISOString(),
+        addedBy: auditor() || 'Unknown',
+        fileName: (file.name || 'photo.jpg').replace(/\.[^.]+$/, '') + '.jpg'
+      };
+      return dbPutPhoto(record).then(function () {
+        var c = cases[caseKey];
+        if (c) {
+          ensurePhotoIds(c).push(id);
+          logAction(c, 'Photo evidence added', auditor());
+          saveCases();
+        }
+        return record;
+      });
+    });
+  }
+
+  function removePhotoFromCase(caseKey, photoIdVal) {
+    return dbDeletePhoto(photoIdVal).then(function () {
+      var c = cases[caseKey];
+      if (c && c.photoIds) {
+        c.photoIds = c.photoIds.filter(function (id) { return id !== photoIdVal; });
+        logAction(c, 'Photo evidence removed', auditor());
+        saveCases();
+      }
+    });
+  }
+
+  function photoObjectUrl(record) {
+    return URL.createObjectURL(record.blob);
+  }
+
+  function renderPhotoSection(r, c) {
+    var grid = $('photoGrid');
+    if (!grid) return;
+    grid.innerHTML = '<div style="color:var(--muted);font-size:.74rem">Loading…</motion></motion></div>';
+    dbPhotosForCase(r.key).then(function (photos) {
+      if (!photos.length) {
+        grid.innerHTML = '<motion style="display:contents"></motion><div class="photo-drop">No photos yet — use Add photo or drop images here</div>';
+        return;
+      }
+      grid.innerHTML = photos.map(function (p) {
+        var url = photoObjectUrl(p);
+        return '<div class="photo-thumb" data-id="' + esc(p.id) + '" data-url="' + esc(url) + '">' +
+          '<img src="' + url + '" alt="' + esc(p.caption) + '">' +
+          '<button class="del" data-del="' + esc(p.id) + '" title="Remove">×</button></div>';
+      }).join('');
+      grid.querySelectorAll('.photo-thumb').forEach(function (el) {
+        el.onclick = function (e) {
+          if (e.target.classList.contains('del')) return;
+          openLightbox(el.getAttribute('data-id'));
+        };
+      });
+      grid.querySelectorAll('.del').forEach(function (btn) {
+        btn.onclick = function (e) {
+          e.stopPropagation();
+          if (!confirm('Remove this photo?')) return;
+          removePhotoFromCase(r.key, btn.getAttribute('data-del')).then(function () {
+            renderPhotoSection(r, c);
+            toast('Photo removed');
+          });
+        };
+      });
+    }).catch(function () { grid.innerHTML = '<div style="color:var(--danger);font-size:.74rem">Could not load photos</div>'; });
+  }
+
+  function openLightbox(id) {
+    dbGetPhoto(id).then(function (p) {
+      if (!p) return;
+      lightboxPhoto = p;
+      $('lightboxImg').src = photoObjectUrl(p.blob);
+      $('lightboxCaption').innerHTML = '<strong>' + esc(p.caption) + '</strong><br>' +
+        esc(p.addedBy) + ' · ' + new Date(p.addedAt).toLocaleString() + '<br>' +
+        '<span class="mono" style="font-size:.68rem">Case: ' + esc(p.caseKey.slice(0, 60)) + '</span>';
+      $('photoLightbox').classList.add('show');
+    });
+  }
+
+  function handlePhotoFiles(caseKey, files) {
+    var list = Array.prototype.slice.call(files || []).filter(function (f) { return f.type.indexOf('image/') === 0; });
+    if (!list.length) { toast('No images selected'); return Promise.resolve(); }
+    var chain = Promise.resolve();
+    list.forEach(function (file) {
+      chain = chain.then(function () { return addPhotoToCase(caseKey, file); });
+    });
+    return chain.then(function () {
+      toast(list.length + ' photo(s) attached');
+      var r = findRow(caseKey);
+      if (r) { openDetail(caseKey); }
+    }).catch(function () { toast('Failed to attach photo'); });
+  }
+
+  function exportEvidencePackage() {
+    if (typeof JSZip === 'undefined') { toast('ZIP library not loaded'); return; }
+    toast('Building evidence package…');
+    dbAllPhotos().then(function (photos) {
+      var zip = new JSZip();
+      zip.file('session.json', JSON.stringify({
+        cases: cases,
+        wins: wins,
+        exportedAt: new Date().toISOString(),
+        auditor: auditor(),
+        version: 2
+      }, null, 2));
+      var manifest = photos.map(function (p) {
+        return { id: p.id, caseKey: p.caseKey, caption: p.caption, addedAt: p.addedAt, addedBy: p.addedBy, fileName: p.fileName };
+      });
+      zip.file('photos/manifest.json', JSON.stringify(manifest, null, 2));
+      var folder = zip.folder('photos');
+      photos.forEach(function (p) {
+        folder.file(p.id + '.jpg', p.blob);
+      });
+      return zip.generateAsync({ type: 'blob' });
+    }).then(function (blob) {
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'ROC_Evidence_' + new Date().toISOString().slice(0, 10) + '.zip';
+      a.click();
+      toast('Evidence package downloaded');
+    }).catch(function () { toast('Export failed'); });
+  }
+
+  function importEvidencePackage(file) {
+    if (!file || typeof JSZip === 'undefined') return;
+    toast('Importing evidence…');
+    var reader = new FileReader();
+    reader.onload = function (e) {
+      JSZip.loadAsync(e.target.result).then(function (zip) {
+        return zip.file('session.json').async('string').then(function (txt) {
+          var data = JSON.parse(txt);
+          if (data.cases) cases = data.cases;
+          if (data.wins) {
+            data.wins.forEach(function (w) {
+              if (!wins.some(function (x) { return x.id === w.id; })) wins.push(w);
+            });
+          }
+          saveCases();
+          saveWins();
+          return zip.file('photos/manifest.json').async('string').catch(function () { return '[]'; });
+        }).then(function (manifestTxt) {
+          var manifest = JSON.parse(manifestTxt || '[]');
+          var chain = Promise.resolve();
+          manifest.forEach(function (meta) {
+            chain = chain.then(function () {
+              return zip.file('photos/' + meta.id + '.jpg').async('blob').then(function (blob) {
+                return dbPutPhoto({
+                  id: meta.id,
+                  caseKey: meta.caseKey,
+                  blob: blob,
+                  caption: meta.caption,
+                  addedAt: meta.addedAt,
+                  addedBy: meta.addedBy,
+                  fileName: meta.fileName
+                });
+              });
+            });
+          });
+          return chain;
+        });
+      }).then(function () {
+        applyQueue();
+        toast('Evidence package imported');
+      }).catch(function () { toast('Invalid evidence package'); });
+    };
+    reader.readAsArrayBuffer(file);
+  }
+
   function loadWins() {
     try { return JSON.parse(localStorage.getItem(WINS_KEY) || '[]'); } catch (e) { return []; }
   }
@@ -163,7 +446,9 @@
       flags: (r.flags || []).slice(),
       priority: r.priority,
       findings: (c.findings || '').trim(),
-      sheet: r.sheet
+      sheet: r.sheet,
+      photoIds: (c.photoIds || []).slice(),
+      photoCount: (c.photoIds || []).length
     });
     saveWins();
     c.archivedWinId = id;
@@ -270,20 +555,22 @@
       '</div>' +
       '<div class="section-header" style="margin:16px 0 8px"><div><div class="section-title">Recent wins</div><div class="section-subtitle">Last 50 sealed investigations</div></div></div>' +
       '<div style="overflow:auto;max-height:400px;border:1px solid var(--border);border-radius:var(--radius)">' +
-      '<table class="win-table"><thead><tr><th>Closed</th><th>Investigator</th><th>Product</th><th>Location</th><th>Var</th><th>Days</th><th>Findings</th></tr></thead>' +
+      '<table class="win-table"><thead><tr><th>Closed</th><th>Investigator</th><th>Product</th><th>Location</th><th>Var</th><th>📷</th><th>Days</th><th>Findings</th></tr></thead>' +
       '<tbody id="winsTableBody"></tbody></table></div>';
 
     var tbody = $('winsTableBody');
     var recent = wins.slice().sort(function (a, b) { return b.closedAt.localeCompare(a.closedAt); }).slice(0, 50);
     if (!recent.length) {
-      tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:24px">No wins recorded yet. Close investigations with findings to build your track record.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:24px">No wins recorded yet. Close investigations with findings to build your track record.</td></tr>';
     } else {
       tbody.innerHTML = recent.map(function (w) {
         var v = w.variance != null ? ((w.variance > 0 ? '+' : '') + w.variance) : '—';
+        var photos = w.photoCount || (w.photoIds ? w.photoIds.length : 0);
+        var photoCell = photos ? '<span class="photo-badge link view-win-photos" data-ids="' + esc((w.photoIds || []).join(',')) + '">' + photos + '</span>' : '—';
         return '<tr><td style="white-space:nowrap">' + new Date(w.closedAt).toLocaleDateString() + '</td>' +
           '<td>' + esc(w.investigator) + '</td><td title="' + esc(w.product) + '">' + esc((w.product || '').slice(0, 28)) + '</td>' +
           '<td class="mono" style="font-size:.68rem">' + esc(w.address || '—') + '</td>' +
-          '<td>' + v + '</td><td>' + (w.daysToResolve != null ? w.daysToResolve : '—') + '</td>' +
+          '<td>' + v + '</td><td>' + photoCell + '</td><td>' + (w.daysToResolve != null ? w.daysToResolve : '—') + '</td>' +
           '<td style="max-width:220px;font-size:.72rem">' + esc((w.findings || '').slice(0, 100)) + (w.findings && w.findings.length > 100 ? '…' : '') + '</td></tr>';
       }).join('');
     }
@@ -291,6 +578,12 @@
     $('btnImpactReport').onclick = exportImpactReport;
     $('btnExportWinsCsv').onclick = exportWinsCsv;
     $('btnClearWins').onclick = clearWinsArchive;
+    document.querySelectorAll('.view-win-photos').forEach(function (el) {
+      el.onclick = function () {
+        var ids = el.getAttribute('data-ids').split(',').filter(Boolean);
+        if (ids[0]) openLightbox(ids[0]);
+      };
+    });
 
     destroyImpactCharts();
     var tx = cssVar('--text'), mt = cssVar('--muted'), bd = cssVar('--border');
@@ -670,14 +963,16 @@
     if (r.isMigration || r.isQuarantine) items.push({ id: 'special_handling', text: 'Special location handling confirmed', done: false });
     if (r.noteInsights.locations.length) items.push({ id: 'traced_locations', text: 'Referenced locations in notes traced', done: false });
     if (r.isGhost) items.push({ id: 'physical_search', text: 'Physical search completed for ghost inventory', done: false });
+    items.push({ id: 'photo_evidence', text: 'Photo evidence captured (if applicable)', done: false });
     return items;
   }
 
   function ensureCase(r) {
     var prev = lastSnapshot[r.key];
-    if (!cases[r.key]) {
+      if (!cases[r.key]) {
       cases[r.key] = {
         status: r.autoInvestigate ? 'open' : 'closed', findings: '', physical: null,
+        photoIds: [],
         checklist: defaultChecklist(r),
         history: [{ at: new Date().toISOString(), action: 'Case opened (auto-flagged)', by: auditor() }],
         closedAt: null
@@ -1314,6 +1609,10 @@
       '<div class="fld"><div class="fl">Batch</div><div class="fv mono">' + esc(r.batch || '—') + '</div></div>' +
       '<div class="fld"><div class="fl">Notes</div><div class="fv" style="font-size:.76rem;color:var(--note)">' + esc(r.notes || '—') + '</div></div></div>' +
       insightHtml + relatedHtml +
+      '<div class="section"><motion style="display:contents"></motion><div class="section-title">Photo evidence</div>' +
+      '<label class="btn" style="cursor:pointer;margin-bottom:6px">Add photo<input type="file" id="photoInput" accept="image/*" capture="environment" multiple hidden></label>' +
+      '<div class="photo-grid" id="photoGrid"></div>' +
+      '<div class="photo-drop" id="photoDrop">Or drop images here (bin labels, floor photos, METRC screens)</div></div>' +
       '<div class="section"><div class="section-title">Investigation</div>' +
       '<select class="status-sel" id="statusSel">' +
       ['open', 'in_progress', 'blocked', 'ready', 'closed'].map(function (s) {
@@ -1329,6 +1628,7 @@
       }).join('') + '</ul></div>';
 
     bindDetailEvents(r, c);
+    renderPhotoSection(r, c);
     updateClosureUI(r);
     renderTable();
   }
@@ -1412,6 +1712,18 @@
     document.querySelectorAll('.copy-btn').forEach(function (b) {
       b.onclick = function (e) { e.stopPropagation(); copyText(b, b.getAttribute('data-copy')); };
     });
+    var pi = $('photoInput');
+    if (pi) pi.onchange = function () { handlePhotoFiles(r.key, this.files); this.value = ''; };
+    var pd = $('photoDrop');
+    if (pd) {
+      pd.ondragover = function (e) { e.preventDefault(); pd.style.borderColor = 'var(--accent)'; };
+      pd.ondragleave = function () { pd.style.borderColor = ''; };
+      pd.ondrop = function (e) {
+        e.preventDefault();
+        pd.style.borderColor = '';
+        handlePhotoFiles(r.key, e.dataTransfer.files);
+      };
+    }
   }
 
   function updateClosureUI(r) {
@@ -1844,6 +2156,20 @@
     $('btnExportCSV').onclick = exportCSV;
     $('btnExportOpen').onclick = exportOpenCases;
     $('btnExportImpact').onclick = exportImpactReport;
+    $('btnExportEvidence').onclick = exportEvidencePackage;
+    $('btnImportEvidence').onclick = function () { $('evidenceInput').click(); };
+    $('evidenceInput').onchange = function () {
+      if ($('evidenceInput').files[0]) importEvidencePackage($('evidenceInput').files[0]);
+      $('evidenceInput').value = '';
+    };
+    $('lightboxClose').onclick = function () { $('photoLightbox').classList.remove('show'); };
+    $('lightboxDownload').onclick = function () {
+      if (!lightboxPhoto) return;
+      var a = document.createElement('a');
+      a.href = photoObjectUrl(lightboxPhoto.blob);
+      a.download = lightboxPhoto.fileName || 'evidence.jpg';
+      a.click();
+    };
     $('btnTheme').onclick = function () {
       var next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
       document.documentElement.setAttribute('data-theme', next);
@@ -1866,6 +2192,7 @@
         $('lineageModal').classList.remove('show');
         $('shortcutsModal').classList.remove('show');
         $('importModal').classList.remove('show');
+        $('photoLightbox').classList.remove('show');
         return;
       }
       if (e.key === '?' && !isTyping()) { e.preventDefault(); $('shortcutsModal').classList.toggle('show'); return; }
