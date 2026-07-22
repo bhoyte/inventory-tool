@@ -102,7 +102,7 @@ tr.closed td{opacity:.55}
 .pill-orphan{background:rgba(245,158,11,.12);color:var(--warn)}
 .pill-notes,.pill-note_alert{background:rgba(52,211,153,.12);color:var(--note)}
 .pill-sku_dup{background:rgba(124,92,240,.14);color:var(--accent2)}
-.pill-lowconf{background:rgba(245,158,11,.12);color:var(--warn)}
+.pill-merge_conflict{background:rgba(239,68,68,.12);color:var(--danger)}
 .copy-btn{background:none;border:1px solid var(--border);color:var(--muted);border-radius:4px;padding:1px 5px;font-size:.58rem;cursor:pointer;margin-left:4px}
 .copy-btn:hover{color:var(--accent);border-color:var(--accent)}
 .copy-btn.copied{color:var(--ok);border-color:var(--ok)}
@@ -176,6 +176,16 @@ body.compact td{padding:3px 7px}body.compact th{padding:4px 7px}
 .pick-q{background:rgba(168,85,247,.18);color:var(--purple);padding:1px 6px;border-radius:4px;font-size:.64rem;font-weight:700}
 .pick-n{background:rgba(245,158,11,.14);color:var(--warn);padding:1px 6px;border-radius:4px;font-size:.64rem;font-weight:700}
 .link{color:var(--accent);text-decoration:underline;cursor:pointer}
+.import-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px}
+@media(max-width:700px){.import-grid{grid-template-columns:1fr}}
+.import-grid label{font-size:.72rem;color:var(--muted);display:block;margin-bottom:4px}
+.import-grid select,.import-grid input{width:100%;background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:7px;font-size:.76rem}
+.map-table{width:100%;font-size:.74rem;margin-top:8px}
+.map-table th,.map-table td{padding:6px 8px;border-bottom:1px solid var(--border);text-align:left}
+.map-table th{color:var(--muted);font-size:.66rem;text-transform:uppercase}
+.preview-box{max-height:120px;overflow:auto;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:8px;font-size:.7rem;color:var(--muted);margin-top:8px}
+.source-list{font-size:.7rem;color:var(--muted);line-height:1.5;margin-top:10px}
+.source-list li{margin-bottom:4px;list-style:none;padding-left:10px;border-left:2px solid var(--border)}
 </style>
 </head>
 <body>
@@ -191,11 +201,12 @@ body.compact td{padding:3px 7px}body.compact th{padding:4px 7px}
       </div>
     </div>
     <label class="load-zone" id="loadZone">
-      <input type="file" id="fileInput" accept=".xlsx,.xls,.csv" hidden>
-      <span id="loadLabel">Drop workbook or click · .xlsx / .csv</span>
+      <input type="file" id="fileInput" accept=".xlsx,.xls,.csv" multiple hidden>
+      <span id="loadLabel">Add file · .xlsx / .csv (one or many)</span>
     </label>
     <input class="inp" id="auditorName" placeholder="Your name (audit trail)" style="width:150px">
     <div class="top-actions">
+      <button class="btn" id="btnClearData" title="Clear all imported data">Clear data</button>
       <button class="btn" id="btnImportSession" title="Import investigation session JSON">Import session</button>
       <input type="file" id="sessionInput" accept=".json" hidden>
       <button class="btn" id="btnExportSession">Export session</button>
@@ -225,6 +236,8 @@ body.compact td{padding:3px 7px}body.compact th{padding:4px 7px}
         <button class="queue-btn" data-queue="all"><span class="badge" id="qAll">0</span><div class="label">All records</div><div class="sub">Full sheet view</div></button>
         <h3 style="margin-top:14px">Sheet progress</h3>
         <div id="sheetProgress" style="font-size:.72rem;color:var(--muted);line-height:1.5"></div>
+        <h3 style="margin-top:14px">Data sources</h3>
+        <ul class="source-list" id="sourceList"><li>No files loaded yet</li></ul>
         <h3 style="margin-top:14px">Tips</h3>
         <div style="font-size:.68rem;color:var(--muted);line-height:1.5"><span class="kbd">/</span> search · <span class="kbd">j</span>/<span class="kbd">k</span> navigate · <span class="kbd">?</span> shortcuts</div>
       </aside>
@@ -256,8 +269,8 @@ body.compact td{padding:3px 7px}body.compact th{padding:4px 7px}
         </div>
         <div class="table-wrap">
           <div class="empty" id="emptyState">
-            <h2>Load your inventory workbook</h2>
-            <p>Export from InfoPlus / PICC migration log (.xlsx) and drop it above.</p>
+            <h2>Load inventory data</h2>
+            <p>Drop a single CSV, multiple CSVs, or a workbook. Each file can be added, merged, or mapped independently.</p>
           </div>
           <table id="mainTable" style="display:none">
             <thead><tr>
@@ -296,6 +309,59 @@ body.compact td{padding:3px 7px}body.compact th{padding:4px 7px}
   <div class="view-panel" id="viewDashboard"><div class="dash" id="dashContent"><div class="empty"><h2>Dashboard</h2><p>Load a workbook to see KPIs and charts.</p></div></div></div>
   <div class="view-panel" id="viewLocations"><div class="dash" id="locContent"></div></div>
   <div class="view-panel" id="viewSkus"><div class="dash" id="skuContent"></div></div>
+</div>
+<div class="modal-overlay" id="importModal">
+  
+  <div class="modal" style="max-width:720px">
+    <div class="modal-h">
+      <strong>Import data</strong>
+      <span id="importFileName" style="font-size:.74rem;color:var(--muted);margin-left:8px"></span>
+      <span style="flex:1"></span>
+      <button class="btn" id="importCancel">Cancel</button>
+      <button class="btn primary" id="importConfirm">Import</button>
+    </div>
+    <div style="padding:14px;overflow-y:auto;max-height:70vh">
+      <div class="import-grid">
+        <div>
+          <label>Source type</label>
+          <select id="importSourceType">
+            <option value="auto">Auto-detect</option>
+            <option value="picc">InfoPlus / PICC</option>
+            <option value="metrc">METRC export</option>
+            <option value="migration">Migration log</option>
+            <option value="stakeholder">Stakeholder / other</option>
+          </select>
+        </div>
+        <div>
+          <label>Import mode</label>
+          <select id="importMode">
+            <option value="add">Add as new source tab</option>
+            <option value="merge">Merge into existing records</option>
+            <option value="replace">Replace all data</option>
+          </select>
+        </div>
+        <div id="sheetNameWrap">
+          <label>Tab name</label>
+          <input id="importSheetName" placeholder="e.g. METRC snapshot 7/22">
+        </div>
+        <div id="mergeKeyWrap" style="display:none">
+          <label>Match records by</label>
+          <select id="importMergeKey">
+            <option value="tag">METRC tag (UID)</option>
+            <option value="sku_loc_batch">SKU + location + batch</option>
+            <option value="sku_loc">SKU + location</option>
+            <option value="sku">SKU only (broad)</option>
+          </select>
+        </div>
+      </div>
+      <p style="font-size:.72rem;color:var(--muted);margin-bottom:8px" id="importModeHint">Adds this file as its own tab. Import InfoPlus, METRC, and stakeholder CSVs one at a time to build the picture.</p>
+      <div id="columnMapSection" style="display:none">
+        <div class="section-title" style="margin-bottom:6px">Column mapping</div>
+        <table class="map-table"><tbody id="columnMapBody"></tbody></table>
+      </div>
+      <div class="preview-box" id="importPreview"></div>
+    </div>
+  </div>
 </div>
 <div class="modal-overlay" id="lineageModal">
   <div class="modal">

@@ -4,7 +4,12 @@
 
   var SESSION_KEY = 'nabis_inv_platform_v2';
   var SETTINGS_KEY = 'nabis_inv_settings_v1';
-  var workbook = { sheets: {}, sheetNames: [], fileName: '' };
+  var WORKBOOK_KEY = 'nabis_inv_workbook_v1';
+  var SOURCES_KEY = 'nabis_inv_sources_v1';
+  var ALL_SHEET = '__all__';
+  var workbook = loadWorkbook();
+  var importSources = loadImportSources();
+  var pendingImport = null;
   var activeSheet = '';
   var activeQueue = 'needs';
   var activeView = 'investigate';
@@ -44,10 +49,70 @@
       receiptId: ['item receipt location id'], asn: ['asn'], lob: ['lob'], warehouse: ['warehouse'],
       qty: ['current quantity'], address: ['warehouse location'], sku: ['sku'], date: ['received date'],
       tag: ['product id tag'], desc: ['item description'], metrc: ['metric', 'metrc amount']
+    },
+    metrc: {
+      tag: ['tag', 'label', 'package label', 'metrc tag', 'package tag', 'uid', 'product id tag'],
+      qty: ['quantity', 'qty', 'remaining quantity', 'current quantity', 'metrc amount', 'on hand'],
+      address: ['location', 'address', 'warehouse location', 'sublocation'],
+      desc: ['item', 'product', 'item name', 'product name', 'item description', 'strain'],
+      batch: ['batch', 'production batch', 'item batch', 'production batch number'],
+      notes: ['notes', 'note', 'investigation notes', 'invetsigation notes'],
+      date: ['received date', 'package date', 'date', 'packaged date'],
+      sku: ['sku', 'product id', 'item id']
+    },
+    stakeholder: {
+      sku: ['sku', 'product id', 'item id', 'uuid'],
+      tag: ['tag', 'label', 'metrc', 'uid', 'product id tag'],
+      address: ['location', 'address', 'bin', 'warehouse location', 'loc'],
+      qty: ['quantity', 'qty', 'on hand', 'on-hand', 'current quantity', 'units'],
+      metrc: ['metrc', 'metrc amount', 'metric', 'compliance qty'],
+      desc: ['description', 'product', 'item', 'item description', 'name'],
+      batch: ['batch', 'lot', 'item batch'],
+      notes: ['notes', 'comment', 'comments', 'investigation notes'],
+      date: ['date', 'received', 'received date']
     }
   };
 
+  var CANONICAL_FIELDS = [
+    { id: 'sku', label: 'SKU', required: true },
+    { id: 'tag', label: 'METRC tag' },
+    { id: 'address', label: 'Location' },
+    { id: 'qty', label: 'On-hand qty' },
+    { id: 'metrc', label: 'METRC amount' },
+    { id: 'desc', label: 'Description' },
+    { id: 'batch', label: 'Batch' },
+    { id: 'notes', label: 'Notes' },
+    { id: 'date', label: 'Date' },
+    { id: 'pick', label: 'Pick status' },
+    { id: 'lob', label: 'LOB / warehouse' }
+  ];
+
   function $(id) { return document.getElementById(id); }
+
+  function loadWorkbook() {
+    try {
+      var w = JSON.parse(localStorage.getItem(WORKBOOK_KEY) || 'null');
+      if (w && w.sheets && w.sheetNames) return w;
+    } catch (e) {}
+    return { sheets: {}, sheetNames: [], fileName: '' };
+  }
+  function saveWorkbook() {
+    try { localStorage.setItem(WORKBOOK_KEY, JSON.stringify(workbook)); } catch (e) { toast('Dataset too large to auto-save — export session often'); }
+  }
+  function loadImportSources() {
+    try { return JSON.parse(localStorage.getItem(SOURCES_KEY) || '[]'); } catch (e) { return []; }
+  }
+  function saveImportSources() {
+    try { localStorage.setItem(SOURCES_KEY, JSON.stringify(importSources)); } catch (e) {}
+  }
+  function renderSourceList() {
+    var el = $('sourceList');
+    if (!el) return;
+    if (!importSources.length) { el.innerHTML = '<li>No files loaded yet</li>'; return; }
+    el.innerHTML = importSources.slice().reverse().slice(0, 8).map(function (s) {
+      return '<li><strong>' + esc(s.sheet) + '</strong> · ' + esc(s.file) + '<br>' + s.rows + ' rows · ' + esc(s.type) + ' · ' + new Date(s.at).toLocaleString() + '</li>';
+    }).join('');
+  }
 
   function loadCases() {
     try { return JSON.parse(localStorage.getItem(SESSION_KEY) || '{}'); } catch (e) { return {}; }
@@ -112,9 +177,11 @@
   }
   function copyBtn(val) { return '<button class="copy-btn" data-copy="' + esc(val) + '">copy</button>'; }
   function normHeader(h) { return String(h || '').trim().toLowerCase(); }
-  function detectSchema(headers) {
+  function detectSchema(headers, sourceType) {
+    if (sourceType && sourceType !== 'auto' && SCHEMA_MAP[sourceType]) return sourceType;
     var h = headers.map(normHeader);
     if (h.indexOf('invetsigation notes') >= 0 || h.indexOf('outstanding pick quantity') >= 0) return 'picc';
+    if (h.some(function (x) { return x === 'label' || x === 'package label'; }) && h.some(function (x) { return x.indexOf('quantity') >= 0 || x === 'qty'; })) return 'metrc';
     if (h.indexOf('item receipt location id') >= 0) return 'acreage';
     if (h.indexOf('warehouse') >= 0 && h.indexOf('warehouse location') >= 0 && h.indexOf('lob') < 0) return 'bloom';
     return 'standard';
@@ -146,7 +213,8 @@
   }
   function stableKey(r) { return [r.sheet, r.address, r.sku, r.batch, r.tag, r.date].join('|'); }
 
-  function mapRow(raw, headers, schemaKey, sheetName) {
+  function mapRow(raw, headers, schemaKey, sheetName, meta) {
+    if (meta && meta.mapping) return mapRowWithMapping(raw, headers, meta.mapping, sheetName, meta);
     var hmap = {};
     headers.forEach(function (hdr, i) { hmap[normHeader(hdr)] = i; });
     var schema = SCHEMA_MAP[schemaKey] || SCHEMA_MAP.standard;
@@ -160,15 +228,109 @@
     var qty = parseNum(get(schema.qty || ['current quantity']));
     var metrcRaw = get(schema.metrc || []);
     var sku = get(schema.sku || ['sku']);
-    if (!sku) return null;
-    return {
+    if (!sku) {
+      var tagOnly = get(schema.tag || ['product id tag', 'tag', 'label']);
+      if (!tagOnly) return null;
+      sku = tagOnly;
+    }
+    return attachImportMeta({
       sheet: sheetName, lob: get(schema.lob || []) || sheetName, qty: qty,
       pick: get(schema.pick || []), address: get(schema.address || []), sku: sku,
       date: get(schema.date || []), tag: get(schema.tag || []), desc: get(schema.desc || []),
       metrcRaw: metrcRaw, metrc: parseMetrc(metrcRaw), batch: get(schema.batch || []),
       notes: get(schema.notes || []), asn: get(schema.asn || []), warehouse: get(schema.warehouse || []),
       receiptId: get(schema.receiptId || []), key: ''
-    };
+    }, meta);
+  }
+
+  function mapRowWithMapping(raw, headers, mapping, sheetName, meta) {
+    var idxOf = {};
+    headers.forEach(function (h, i) { idxOf[h] = i; });
+    function val(field) {
+      var col = mapping[field];
+      if (!col || idxOf[col] === undefined) return '';
+      var v = raw[idxOf[col]];
+      return v == null ? '' : String(v).trim();
+    }
+    var sku = val('sku') || val('tag');
+    if (!sku) return null;
+    var metrcRaw = val('metrc');
+    return attachImportMeta({
+      sheet: sheetName, lob: val('lob') || sheetName, qty: parseNum(val('qty')),
+      pick: val('pick'), address: val('address'), sku: sku, date: val('date'),
+      tag: val('tag'), desc: val('desc'), metrcRaw: metrcRaw, metrc: parseMetrc(metrcRaw),
+      batch: val('batch'), notes: val('notes'), asn: '', warehouse: '', receiptId: '', key: ''
+    }, meta);
+  }
+
+  function attachImportMeta(row, meta) {
+    if (meta) {
+      row.importFile = meta.file;
+      row.importType = meta.sourceType;
+      row.importedAt = meta.importedAt;
+    }
+    return row;
+  }
+
+  function autoColumnMap(headers, schemaKey) {
+    var schema = SCHEMA_MAP[schemaKey] || SCHEMA_MAP.stakeholder;
+    var hmap = {};
+    headers.forEach(function (hdr) { hmap[normHeader(hdr)] = hdr; });
+    var mapping = {};
+    CANONICAL_FIELDS.forEach(function (field) {
+      var keys = schema[field.id] || [];
+      for (var i = 0; i < keys.length; i++) {
+        if (hmap[keys[i]]) { mapping[field.id] = hmap[keys[i]]; break; }
+      }
+    });
+    return mapping;
+  }
+
+  function uniqueSheetName(base) {
+    var name = base.replace(/\.[^.]+$/, '').slice(0, 40) || 'Import';
+    if (!workbook.sheets[name]) return name;
+    var n = 2;
+    while (workbook.sheets[name + ' (' + n + ')']) n++;
+    return name + ' (' + n + ')';
+  }
+
+  function mergeKeyFor(row, mode) {
+    if (mode === 'tag' && row.tag) return 'tag:' + row.tag;
+    if (mode === 'sku_loc_batch') return 'slb:' + row.sku + '|' + row.address + '|' + row.batch;
+    if (mode === 'sku_loc') return 'sl:' + row.sku + '|' + row.address;
+    return 'sku:' + row.sku;
+  }
+
+  function findMergeTarget(row, mode) {
+    if (mode === 'tag' && !row.tag) return null;
+    var key = mergeKeyFor(row, mode);
+    var rows = allRows().filter(function (r) { return r.sheet !== ALL_SHEET; });
+    for (var i = 0; i < rows.length; i++) {
+      if (mergeKeyFor(rows[i], mode) === key) return rows[i];
+    }
+    return null;
+  }
+
+  function mergeRowInto(target, src, label) {
+    ['qty', 'metrc', 'metrcRaw', 'address', 'batch', 'desc', 'pick', 'date', 'tag'].forEach(function (f) {
+      var sv = src[f], tv = target[f];
+      if (sv == null || sv === '') return;
+      if (tv == null || tv === '') target[f] = sv;
+      else if (f === 'qty' && tv !== sv) {
+        target.mergeConflicts = target.mergeConflicts || [];
+        target.mergeConflicts.push('On-hand ' + tv + ' vs ' + sv + ' (' + label + ')');
+      } else if ((f === 'metrc' || f === 'metrcRaw') && String(tv) !== String(sv)) {
+        target.mergeConflicts = target.mergeConflicts || [];
+        target.mergeConflicts.push('METRC ' + tv + ' vs ' + sv + ' (' + label + ')');
+      }
+    });
+    if (src.notes) {
+      var prefix = '[' + label + '] ';
+      if (!target.notes) target.notes = prefix + src.notes;
+      else if (target.notes.indexOf(src.notes) < 0) target.notes += '\n' + prefix + src.notes;
+    }
+    target.importLayers = target.importLayers || [];
+    target.importLayers.push({ file: src.importFile, type: src.importType, at: src.importedAt });
   }
 
   function buildSkuMap() {
@@ -291,6 +453,7 @@
     if (r.isOrphan) r.flags.push('orphan');
     if (r.skuDup) r.flags.push('sku_dup');
     if (r.metrcConfidence === 'low') r.flags.push('lowconf');
+    if (r.mergeConflicts && r.mergeConflicts.length) r.flags.push('merge_conflict');
     r.autoInvestigate = r.flags.some(function (f) { return f !== 'notes'; }) || r.varianceMismatch;
     r.priority = calcPriority(r);
     r.zone = zoneFromAddress(r.address);
@@ -300,10 +463,16 @@
 
   function allRows() {
     var out = [];
-    workbook.sheetNames.forEach(function (s) { (workbook.sheets[s] || []).forEach(function (r) { out.push(r); }); });
+    workbook.sheetNames.forEach(function (s) {
+      if (s === ALL_SHEET) return;
+      (workbook.sheets[s] || []).forEach(function (r) { out.push(r); });
+    });
     return out;
   }
-  function activeRows() { return workbook.sheets[activeSheet] || []; }
+  function activeRows() {
+    if (activeSheet === ALL_SHEET) return workbook.sheets[ALL_SHEET] || [];
+    return workbook.sheets[activeSheet] || [];
+  }
 
   function loadSnapshot() {
     try { lastSnapshot = JSON.parse(localStorage.getItem(SESSION_KEY + '_snap') || '{}'); } catch (e) { lastSnapshot = {}; }
@@ -328,73 +497,250 @@
     } else banner.style.display = 'none';
   }
 
-  function parseWorkbook(buf, name) {
-    loadSnapshot();
-    var wb = XLSX.read(buf, { type: 'array', cellDates: false });
-    workbook.sheets = {};
-    workbook.sheetNames = wb.SheetNames;
-    workbook.fileName = name;
-    wb.SheetNames.forEach(function (sname) {
-      var arr = XLSX.utils.sheet_to_json(wb.Sheets[sname], { header: 1, defval: '' });
-      if (!arr.length) { workbook.sheets[sname] = []; return; }
-      var headers = arr[0].map(String);
-      var schema = detectSchema(headers);
-      var rows = [];
-      for (var i = 1; i < arr.length; i++) {
-        if (!arr[i] || !arr[i].some(function (c) { return String(c).trim(); })) continue;
-        var mapped = mapRow(arr[i], headers, schema, sname);
-        if (mapped) rows.push(mapped);
-      }
-      workbook.sheets[sname] = rows;
+  function parseRawTable(arr, sheetName, opts) {
+    if (!arr || !arr.length) return { headers: [], rows: [], mapping: {} };
+    var headers = arr[0].map(function (h) { return String(h || ''); });
+    var schema = detectSchema(headers, opts.sourceType);
+    var mapping = opts.mapping || autoColumnMap(headers, schema);
+    var meta = {
+      file: opts.file, sourceType: opts.sourceType || schema,
+      importedAt: opts.importedAt, mapping: opts.useMapping ? mapping : null
+    };
+    var rows = [];
+    for (var i = 1; i < arr.length; i++) {
+      if (!arr[i] || !arr[i].some(function (c) { return String(c).trim(); })) continue;
+      var mapped = mapRow(arr[i], headers, schema, sheetName, meta);
+      if (mapped) rows.push(mapped);
+    }
+    return { headers: headers, schema: schema, mapping: mapping, rows: rows };
+  }
+
+  function rebuildAllSourcesSheet() {
+    var combined = [];
+    workbook.sheetNames.forEach(function (sname) {
+      if (sname === ALL_SHEET) return;
+      (workbook.sheets[sname] || []).forEach(function (r) {
+        var copy = Object.assign({}, r);
+        copy.sheet = sname;
+        copy.key = stableKey(copy);
+        combined.push(copy);
+      });
     });
+    workbook.sheets[ALL_SHEET] = combined;
+    if (combined.length && workbook.sheetNames.indexOf(ALL_SHEET) < 0) workbook.sheetNames.unshift(ALL_SHEET);
+  }
+
+  function updateLoadLabel() {
+    var n = allRows().filter(function (r) { return r.sheet !== ALL_SHEET; }).length;
+    var tabs = workbook.sheetNames.filter(function (s) { return s !== ALL_SHEET; }).length;
+    $('loadZone').classList.toggle('loaded', n > 0);
+    $('loadLabel').textContent = n ? (tabs + ' source' + (tabs === 1 ? '' : 's') + ' · ' + n + ' records') : 'Add file · .xlsx / .csv (one or many)';
+  }
+
+  function finalizeWorkbook(activeName) {
     buildSkuMap();
-    workbook.sheetNames.forEach(function (s) { (workbook.sheets[s] || []).forEach(enrichRow); });
+    workbook.sheetNames.forEach(function (s) {
+      if (s !== ALL_SHEET) (workbook.sheets[s] || []).forEach(enrichRow);
+    });
+    rebuildAllSourcesSheet();
+    (workbook.sheets[ALL_SHEET] || []).forEach(enrichRow);
+    saveWorkbook();
     saveCases();
     computeImportDiff();
     snapshotWorkbook();
-    if (!activeSheet || !workbook.sheets[activeSheet]) activeSheet = workbook.sheetNames[0] || '';
-    $('loadZone').classList.add('loaded');
-    $('loadLabel').textContent = name + ' · ' + workbook.sheetNames.length + ' sheets · ' + allRows().length + ' records';
+    if (activeName) activeSheet = activeName;
+    else if (!activeSheet || !workbook.sheets[activeSheet]) activeSheet = workbook.sheetNames[0] || '';
+    updateLoadLabel();
     renderTabs();
     applyQueue();
     renderSheetProgress();
+    renderSourceList();
     refreshActiveView();
-    toast('Loaded ' + allRows().length + ' records');
+  }
+
+  function applyImport(opts) {
+    loadSnapshot();
+    var importedAt = opts.importedAt || new Date().toISOString();
+    var totalAdded = 0, totalMerged = 0;
+
+    if (opts.mode === 'replace') {
+      workbook = { sheets: {}, sheetNames: [], fileName: opts.file };
+      importSources = [];
+    }
+
+    function ingestRows(sheetName, parsed) {
+      var rows = parsed.rows || parsed;
+      if (opts.mode === 'add') {
+        var tab = uniqueSheetName(opts.sheetName || sheetName);
+        workbook.sheets[tab] = rows;
+        if (workbook.sheetNames.indexOf(tab) < 0) workbook.sheetNames.push(tab);
+        importSources.push({ file: opts.file, sheet: tab, type: opts.sourceType, rows: rows.length, at: importedAt, mode: 'add' });
+        totalAdded += rows.length;
+        return tab;
+      }
+      if (opts.mode === 'merge') {
+        rows.forEach(function (row) {
+          var target = findMergeTarget(row, opts.mergeKey);
+          if (target) {
+            mergeRowInto(target, row, opts.sourceType + ':' + opts.file);
+            totalMerged++;
+          } else {
+            var tab2 = uniqueSheetName('Unmatched');
+            if (!workbook.sheets[tab2]) {
+              workbook.sheets[tab2] = [];
+              if (workbook.sheetNames.indexOf(tab2) < 0) workbook.sheetNames.push(tab2);
+            }
+            row.sheet = tab2;
+            workbook.sheets[tab2].push(row);
+            totalAdded++;
+          }
+        });
+        importSources.push({ file: opts.file, sheet: sheetName, type: opts.sourceType, rows: rows.length, at: importedAt, mode: 'merge' });
+        return activeSheet;
+      }
+      workbook.sheets[sheetName] = rows;
+      if (workbook.sheetNames.indexOf(sheetName) < 0) workbook.sheetNames.push(sheetName);
+      totalAdded += rows.length;
+      return sheetName;
+    }
+
+    var lastTab = activeSheet;
+    if (opts.workbookSheets) {
+      Object.keys(opts.workbookSheets).forEach(function (sname) {
+        lastTab = ingestRows(sname, opts.workbookSheets[sname]);
+      });
+    } else {
+      lastTab = ingestRows(opts.sheetName, { rows: opts.rows });
+    }
+
+    saveImportSources();
+    finalizeWorkbook(opts.mode === 'merge' ? activeSheet : lastTab);
+    toast(opts.mode === 'merge' ? ('Merged ' + totalMerged + ' · added ' + totalAdded + ' new') : ('Added ' + totalAdded + ' records'));
+  }
+
+  function openImportModal(payload) {
+    pendingImport = payload;
+    $('importFileName').textContent = payload.file;
+    $('importSheetName').value = uniqueSheetName(payload.file);
+    $('importMode').value = workbook.sheetNames.length ? (payload.isCsv ? 'add' : 'add') : (payload.isWorkbook ? 'replace' : 'add');
+    $('importSourceType').value = payload.detectedType === 'metrc' ? 'metrc' : (payload.detectedType === 'picc' ? 'picc' : 'auto');
+    $('importPreview').textContent = payload.preview;
+    updateImportModeUI();
+    renderColumnMapper();
+    $('importModal').classList.add('show');
+  }
+
+  function updateImportModeUI() {
+    var mode = $('importMode').value;
+    $('sheetNameWrap').style.display = mode === 'add' ? '' : 'none';
+    $('mergeKeyWrap').style.display = mode === 'merge' ? '' : 'none';
+    var hints = {
+      add: 'Adds this file as its own tab. Import InfoPlus, METRC, and stakeholder CSVs one at a time to build the picture.',
+      merge: 'Matches rows in existing data and fills in missing fields. Conflicts are flagged, not overwritten.',
+      replace: 'Clears all sources and loads only this file. Use for a fresh full workbook export.'
+    };
+    $('importModeHint').textContent = hints[mode] || '';
+    $('columnMapSection').style.display = ($('importSourceType').value === 'stakeholder' || mode === 'merge') ? '' : 'none';
+  }
+
+  function renderColumnMapper() {
+    if (!pendingImport || !pendingImport.headers) return;
+    var schema = detectSchema(pendingImport.headers, $('importSourceType').value);
+    var mapping = autoColumnMap(pendingImport.headers, schema);
+    pendingImport.mapping = mapping;
+    $('columnMapBody').innerHTML = CANONICAL_FIELDS.map(function (field) {
+      var opts = '<option value="">— skip —</option>' + pendingImport.headers.map(function (h) {
+        return '<option value="' + esc(h) + '"' + (mapping[field.id] === h ? ' selected' : '') + '>' + esc(h) + '</option>';
+      }).join('');
+      return '<tr><th>' + field.label + (field.required ? ' *' : '') + '</th><td><select data-field="' + field.id + '">' + opts + '</select></td></tr>';
+    }).join('');
+    $('columnMapBody').querySelectorAll('select').forEach(function (sel) {
+      sel.onchange = function () { pendingImport.mapping[sel.getAttribute('data-field')] = sel.value; };
+    });
+  }
+
+  function confirmImport() {
+    if (!pendingImport) return;
+    var mode = $('importMode').value;
+    var sourcePick = $('importSourceType').value;
+    var schema = sourcePick === 'auto' ? pendingImport.detectedType : sourcePick;
+    var mapping = pendingImport.mapping || autoColumnMap(pendingImport.headers, detectSchema(pendingImport.headers, schema));
+    var opts = {
+      file: pendingImport.file,
+      mode: mode,
+      sourceType: detectSchema(pendingImport.headers, schema),
+      sheetName: $('importSheetName').value.trim() || uniqueSheetName(pendingImport.file),
+      mergeKey: $('importMergeKey').value,
+      mapping: mapping,
+      useMapping: sourcePick === 'stakeholder' || mode === 'merge',
+      importedAt: new Date().toISOString()
+    };
+
+    if (pendingImport.workbookSheets) {
+      opts.workbookSheets = {};
+      Object.keys(pendingImport.workbookSheets).forEach(function (sname) {
+        opts.workbookSheets[sname] = parseRawTable(pendingImport.workbookSheets[sname], sname, opts);
+      });
+    } else {
+      opts.rows = parseRawTable(pendingImport.raw, opts.sheetName, opts).rows;
+    }
+
+    $('importModal').classList.remove('show');
+    pendingImport = null;
+    applyImport(opts);
+  }
+
+  function parseFileToPending(file, content, isBinary) {
+    var wb = XLSX.read(content, { type: isBinary ? 'array' : 'string' });
+    var isCsv = file.name.toLowerCase().endsWith('.csv');
+    var payload = { file: file.name, isCsv: isCsv, isWorkbook: !isCsv && wb.SheetNames.length > 1 };
+
+    if (!isCsv && wb.SheetNames.length > 1) {
+      payload.workbookSheets = {};
+      wb.SheetNames.forEach(function (sname) {
+        payload.workbookSheets[sname] = XLSX.utils.sheet_to_json(wb.Sheets[sname], { header: 1, defval: '' });
+      });
+      var first = payload.workbookSheets[wb.SheetNames[0]];
+      payload.headers = first[0].map(String);
+      payload.raw = first;
+      payload.preview = wb.SheetNames.length + ' sheets: ' + wb.SheetNames.join(', ');
+    } else {
+      var arr = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '' });
+      payload.raw = arr;
+      payload.headers = arr[0] ? arr[0].map(String) : [];
+      payload.preview = (arr.length - 1) + ' rows · columns: ' + payload.headers.slice(0, 8).join(', ');
+    }
+    payload.detectedType = detectSchema(payload.headers, 'auto');
+    openImportModal(payload);
   }
 
   function handleFile(file) {
     if (!file) return;
     var reader = new FileReader();
-    if (file.name.toLowerCase().endsWith('.csv')) {
-      reader.onload = function (e) {
-        var wb = XLSX.read(e.target.result, { type: 'string' });
-        var arr = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '' });
-        workbook.sheetNames = ['PICC'];
-        workbook.sheets = { PICC: [] };
-        var headers = arr[0];
-        for (var i = 1; i < arr.length; i++) {
-          var m = mapRow(arr[i], headers, detectSchema(headers), 'PICC');
-          if (m) workbook.sheets.PICC.push(m);
-        }
-        workbook.fileName = file.name;
-        buildSkuMap();
-        workbook.sheets.PICC.forEach(enrichRow);
-        saveCases();
-        snapshotWorkbook();
-        activeSheet = 'PICC';
-        $('loadZone').classList.add('loaded');
-        $('loadLabel').textContent = file.name + ' · ' + workbook.sheets.PICC.length + ' records';
-        renderTabs();
-        applyQueue();
-        renderSheetProgress();
-        refreshActiveView();
-        toast('Loaded CSV');
-      };
+    var isCsv = file.name.toLowerCase().endsWith('.csv');
+    if (isCsv) {
+      reader.onload = function (e) { parseFileToPending(file, e.target.result, false); };
       reader.readAsText(file);
-      return;
+    } else {
+      reader.onload = function (e) { parseFileToPending(file, e.target.result, true); };
+      reader.readAsArrayBuffer(file);
     }
-    reader.onload = function (e) { parseWorkbook(e.target.result, file.name); };
-    reader.readAsArrayBuffer(file);
+  }
+
+  function clearAllData() {
+    if (!confirm('Clear all imported data and investigation cases? Export session first if needed.')) return;
+    workbook = { sheets: {}, sheetNames: [], fileName: '' };
+    cases = {};
+    importSources = [];
+    saveWorkbook();
+    saveCases();
+    saveImportSources();
+    selectedKey = null;
+    updateLoadLabel();
+    renderTabs();
+    applyQueue();
+    renderSourceList();
+    toast('All data cleared');
   }
 
   function statusLabel(s) {
@@ -423,10 +769,12 @@
   function renderTabs() {
     var el = $('sheetTabs');
     el.innerHTML = workbook.sheetNames.map(function (name) {
-      var cnt = (workbook.sheets[name] || []).length;
-      var closed = (workbook.sheets[name] || []).filter(function (r) { return r.status === 'closed'; }).length;
+      var rows = workbook.sheets[name] || [];
+      var label = name === ALL_SHEET ? 'All sources' : name;
+      var cnt = rows.length;
+      var closed = rows.filter(function (r) { return r.status === 'closed'; }).length;
       return '<button class="stab' + (name === activeSheet ? ' active' : '') + '" data-sheet="' + esc(name) + '">' +
-        esc(name) + ' <span style="opacity:.7">(' + closed + '/' + cnt + ')</span></button>';
+        esc(label) + ' <span style="opacity:.7">(' + (name === ALL_SHEET ? cnt : closed + '/' + cnt) + ')</span></button>';
     }).join('');
     el.querySelectorAll('.stab').forEach(function (btn) {
       btn.onclick = function () {
@@ -1154,7 +1502,17 @@
     fi.onchange = function () { handleFile(fi.files[0]); fi.value = ''; };
     lz.ondragover = function (e) { e.preventDefault(); lz.classList.add('drag'); };
     lz.ondragleave = function () { lz.classList.remove('drag'); };
-    lz.ondrop = function (e) { e.preventDefault(); lz.classList.remove('drag'); if (e.dataTransfer.files[0]) handleFile(e.dataTransfer.files[0]); };
+    lz.ondrop = function (e) {
+      e.preventDefault();
+      lz.classList.remove('drag');
+      if (e.dataTransfer.files && e.dataTransfer.files.length) handleFile(e.dataTransfer.files[0]);
+    };
+
+    $('importCancel').onclick = function () { $('importModal').classList.remove('show'); pendingImport = null; };
+    $('importConfirm').onclick = confirmImport;
+    $('importMode').onchange = updateImportModeUI;
+    $('importSourceType').onchange = function () { updateImportModeUI(); renderColumnMapper(); };
+    $('btnClearData').onclick = clearAllData;
 
     $('btnExportSession').onclick = function () {
       var blob = new Blob([JSON.stringify({ cases: cases, exportedAt: new Date().toISOString(), auditor: auditor() }, null, 2)], { type: 'application/json' });
@@ -1202,6 +1560,7 @@
       if (e.key === 'Escape') {
         $('lineageModal').classList.remove('show');
         $('shortcutsModal').classList.remove('show');
+        $('importModal').classList.remove('show');
         return;
       }
       if (e.key === '?' && !isTyping()) { e.preventDefault(); $('shortcutsModal').classList.toggle('show'); return; }
@@ -1233,6 +1592,16 @@
   }
 
   loadSnapshot();
+  if (workbook.sheetNames.length) {
+    buildSkuMap();
+    workbook.sheetNames.forEach(function (s) {
+      if (s !== ALL_SHEET) (workbook.sheets[s] || []).forEach(enrichRow);
+    });
+    rebuildAllSourcesSheet();
+    (workbook.sheets[ALL_SHEET] || []).forEach(enrichRow);
+    updateLoadLabel();
+  }
+  renderSourceList();
   bindEvents();
   applyQueue();
 })();
