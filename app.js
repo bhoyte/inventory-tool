@@ -1106,45 +1106,134 @@
     return items;
   }
 
-  function ensureCase(r) {
+  function isActiveInvestigation(c) {
+    return c && c.status !== 'dismissed' && c.status !== 'clear';
+  }
+
+  function resolveRowStatus(r) {
+    var c = cases[r.key];
+    if (c) {
+      if (c.status === 'dismissed') return 'dismissed';
+      if (isActiveInvestigation(c)) return c.status;
+    }
+    if (r.autoInvestigate) return 'flagged';
+    return 'clear';
+  }
+
+  function applyRowStatus(r) {
+    var c = cases[r.key];
+    r.status = resolveRowStatus(r);
+    r.hasCase = isActiveInvestigation(c);
+    if (r.hasCase) {
+      r.findings = c.findings || '';
+      r.physical = c.physical;
+      r.checklist = c.checklist;
+      r.closedAt = c.closedAt;
+      r.checkDone = c.checklist.filter(function (x) { return x.done; }).length;
+      r.checkTotal = c.checklist.length;
+      r.readyToClose = canClose(c, r);
+      r.physicalDelta = (r.physical !== null && r.physical !== '' && r.qty !== null) ? r.physical - r.qty : null;
+      return;
+    }
+    r.findings = '';
+    r.physical = null;
+    r.checklist = [];
+    r.closedAt = null;
+    r.checkDone = 0;
+    r.checkTotal = 0;
+    r.readyToClose = false;
+    r.physicalDelta = (r.physical !== null && r.physical !== '' && r.qty !== null) ? r.physical - r.qty : null;
+  }
+
+  function startInvestigation(r) {
+    var prev = cases[r.key];
+    cases[r.key] = {
+      status: 'open', findings: '', physical: prev && prev.physical != null ? prev.physical : null,
+      photoIds: (prev && prev.photoIds) ? prev.photoIds.slice() : [],
+      checklist: defaultChecklist(r),
+      history: [{ at: new Date().toISOString(), action: 'Investigation started', by: auditor() }],
+      closedAt: null
+    };
+    saveCases();
+    applyRowStatus(r);
+    applyQueue();
+    renderTabs();
+    renderSheetProgress();
+    openDetail(r.key);
+    toast('Investigation started');
+  }
+
+  function dismissFlag(r) {
+    if (!r.autoInvestigate) return;
+    cases[r.key] = {
+      status: 'dismissed',
+      dismissedAt: new Date().toISOString(),
+      history: [{ at: new Date().toISOString(), action: 'Dismissed — not pursuing', by: auditor() }]
+    };
+    saveCases();
+    applyRowStatus(r);
+    applyQueue();
+    openDetail(r.key);
+    toast('Flag dismissed — you can reconsider later');
+  }
+
+  function reconsiderFlag(r) {
+    delete cases[r.key];
+    saveCases();
+    applyRowStatus(r);
+    applyQueue();
+    openDetail(r.key);
+    toast('Back in the flagged queue');
+  }
+
+  function abandonInvestigation(r) {
+    var c = cases[r.key];
+    if (!isActiveInvestigation(c) || c.status === 'closed' || c.status === 'pending_approval') return;
+    if (!confirm('Abandon this investigation? Checklist, findings, and notes will be discarded.')) return;
+    delete cases[r.key];
+    saveCases();
+    applyRowStatus(r);
+    applyQueue();
+    renderTabs();
+    renderSheetProgress();
+    openDetail(r.key);
+    toast('Investigation abandoned');
+  }
+
+  function handleReimportCase(r) {
     var prev = lastSnapshot[r.key];
-    if (!cases[r.key]) {
-      cases[r.key] = {
-        status: r.autoInvestigate ? 'open' : 'clear', findings: '', physical: null,
-        photoIds: [],
-        checklist: defaultChecklist(r),
-        history: [{ at: new Date().toISOString(), action: r.autoInvestigate ? 'Case opened (auto-flagged)' : 'No investigation flags', by: auditor() }],
-        closedAt: null
-      };
-    } else {
-      if (cases[r.key].status === 'closed' && !cases[r.key].closedAt && !r.autoInvestigate) {
-        cases[r.key].status = 'clear';
-      }
-      if (!cases[r.key].checklist || !cases[r.key].checklist.length) {
-        cases[r.key].checklist = defaultChecklist(r);
-      } else if (r.autoInvestigate && cases[r.key].status === 'clear') {
-        cases[r.key].status = 'open';
-        logAction(cases[r.key], 'Opened — investigation flags detected', auditor());
-      } else if (prev && (cases[r.key].status === 'closed' || cases[r.key].status === 'pending_approval') && (prev.qty !== r.qty || prev.metrc !== r.metrc)) {
-        cases[r.key].status = 'open';
-        logAction(cases[r.key], 'Reopened — quantities changed on re-import', auditor());
-      }
+    var c = cases[r.key];
+    if (!isActiveInvestigation(c) || !prev) return;
+    if ((c.status === 'closed' || c.status === 'pending_approval') && (prev.qty !== r.qty || prev.metrc !== r.metrc)) {
+      c.status = 'open';
+      logAction(c, 'Reopened — quantities changed on re-import', auditor());
     }
   }
 
-  function applyCaseToRow(r) {
-    var c = cases[r.key];
-    if (!c) return;
-    r.status = c.status;
-    r.findings = c.findings || '';
-    r.physical = c.physical;
-    r.checklist = c.checklist;
-    r.closedAt = c.closedAt;
-    r.checkDone = c.checklist.filter(function (x) { return x.done; }).length;
-    r.checkTotal = c.checklist.length;
-    r.readyToClose = canClose(c, r);
-    r.physicalDelta = (r.physical !== null && r.physical !== '' && r.qty !== null) ? r.physical - r.qty : null;
+  function isIdleCase(c) {
+    if (!c) return false;
+    var untouched = !c.findings && !(c.photoIds && c.photoIds.length) && c.physical == null &&
+      (!c.checklist || c.checklist.every(function (x) { return !x.done; }));
+    if (!untouched) return false;
+    if (!c.history || !c.history.length) return true;
+    return c.history.every(function (h) {
+      return /Case opened|No investigation flags|auto-flagged/i.test(h.action);
+    });
   }
+
+  function migrateTrivialCases() {
+    var changed = false;
+    Object.keys(cases).forEach(function (key) {
+      var c = cases[key];
+      if (c.status === 'clear' || (c.status === 'open' && isIdleCase(c))) {
+        delete cases[key];
+        changed = true;
+      }
+    });
+    if (changed) saveCases();
+  }
+
+  function applyCaseToRow(r) { applyRowStatus(r); }
 
   function canClose(c) {
     if (!c.findings || c.findings.trim().length < 12) return false;
@@ -1190,8 +1279,8 @@
     r.autoInvestigate = r.flags.some(function (f) { return f !== 'notes'; }) || r.varianceMismatch;
     r.priority = calcPriority(r);
     r.zone = zoneFromAddress(r.address);
-    ensureCase(r);
-    applyCaseToRow(r);
+    handleReimportCase(r);
+    applyRowStatus(r);
   }
 
   function allRows() {
@@ -1477,11 +1566,17 @@
   }
 
   function statusLabel(s) {
-    return { open: 'Open', in_progress: 'In progress', blocked: 'Blocked', ready: 'Ready', pending_approval: 'Awaiting approval', closed: 'Closed', clear: 'No flags' }[s] || s;
+    return {
+      open: 'Open', in_progress: 'In progress', blocked: 'Blocked', ready: 'Ready',
+      pending_approval: 'Awaiting approval', closed: 'Closed', clear: 'No flags',
+      flagged: 'Flagged', dismissed: 'Dismissed'
+    }[s] || s;
   }
   function statusClass(s) {
     if (s === 'closed') return 'st-closed';
     if (s === 'clear') return 'st-clear';
+    if (s === 'flagged') return 'st-flagged';
+    if (s === 'dismissed') return 'st-dismissed';
     if (s === 'pending_approval') return 'st-pending';
     if (s === 'in_progress') return 'st-progress';
     if (s === 'blocked') return 'st-blocked';
@@ -1507,7 +1602,7 @@
       var rows = workbook.sheets[name] || [];
       var label = name === ALL_SHEET ? 'All sources' : name;
       var cnt = rows.length;
-      var flagged = rows.filter(function (r) { return r.autoInvestigate; }).length;
+      var flagged = rows.filter(function (r) { return r.autoInvestigate && r.status !== 'dismissed'; }).length;
       var closed = rows.filter(function (r) { return r.autoInvestigate && r.status === 'closed'; }).length;
       return '<button class="stab' + (name === activeSheet ? ' active' : '') + '" data-sheet="' + esc(name) + '">' +
         esc(label) + ' <span style="opacity:.7">(' + (name === ALL_SHEET ? cnt : (flagged ? closed + '/' + flagged : cnt)) + ')</span></button>';
@@ -1525,7 +1620,7 @@
   function renderSheetProgress() {
     $('sheetProgress').innerHTML = workbook.sheetNames.map(function (name) {
       var rows = workbook.sheets[name] || [];
-      var flagged = rows.filter(function (r) { return r.autoInvestigate; });
+      var flagged = rows.filter(function (r) { return r.autoInvestigate && r.status !== 'dismissed'; });
       var closed = flagged.filter(function (r) { return r.status === 'closed'; }).length;
       if (!flagged.length) return '<div><strong>' + esc(name) + '</strong>: no flagged rows</div>';
       var pct = Math.round(closed / flagged.length * 100);
@@ -1535,8 +1630,8 @@
 
   function applyQueue() {
     var rows = activeRows().slice();
-    rows.forEach(applyCaseToRow);
-    if (activeQueue === 'needs') filtered = rows.filter(function (r) { return r.autoInvestigate && r.status === 'open'; });
+    rows.forEach(applyRowStatus);
+    if (activeQueue === 'needs') filtered = rows.filter(function (r) { return r.status === 'flagged' || r.status === 'open'; });
     else if (activeQueue === 'progress') filtered = rows.filter(function (r) { return r.status === 'in_progress'; });
     else if (activeQueue === 'blocked') filtered = rows.filter(function (r) { return r.status === 'blocked'; });
     else if (activeQueue === 'ready') filtered = rows.filter(function (r) { return r.readyToClose && r.status !== 'closed' && r.status !== 'pending_approval'; });
@@ -1620,7 +1715,7 @@
   }
 
   function updateQueueCounts(rows) {
-    $('qNeeds').textContent = rows.filter(function (r) { return r.autoInvestigate && r.status === 'open'; }).length;
+    $('qNeeds').textContent = rows.filter(function (r) { return r.status === 'flagged' || r.status === 'open'; }).length;
     $('qProgress').textContent = rows.filter(function (r) { return r.status === 'in_progress'; }).length;
     $('qBlocked').textContent = rows.filter(function (r) { return r.status === 'blocked'; }).length;
     $('qReady').textContent = rows.filter(function (r) { return r.readyToClose && r.status !== 'closed' && r.status !== 'pending_approval'; }).length;
@@ -1630,7 +1725,7 @@
   }
 
   function renderKpis(rows) {
-    var flagged = rows.filter(function (r) { return r.autoInvestigate; });
+    var flagged = rows.filter(function (r) { return r.autoInvestigate && r.status !== 'dismissed'; });
     var closed = flagged.filter(function (r) { return r.status === 'closed'; }).length;
     var open = flagged.length - closed;
     var varM = rows.filter(function (r) { return r.varianceMismatch; }).length;
@@ -1718,7 +1813,7 @@
     $('detailPanel').classList.add('open');
     $('detailTitle').textContent = r.product;
     $('detailSub').textContent = r.sheet + ' · ' + r.address + (r.batch ? ' · ' + r.batch : '');
-    $('closureBar').style.display = r.status === 'clear' ? 'none' : '';
+    $('closureBar').style.display = r.hasCase ? '' : 'none';
 
     var related = findRelated(r);
     var relatedHtml = related.length ? '<div class="section"><div class="section-title">Related records</div>' +
@@ -1738,34 +1833,38 @@
       }).join(', ') + '</div></div>';
     }
 
-    var checklistHtml = c.checklist.map(function (item, idx) {
+    var checklistHtml = (c && c.checklist) ? c.checklist.map(function (item, idx) {
       return '<label><input type="checkbox" data-ci="' + idx + '"' + (item.done ? ' checked' : '') + '> ' + esc(item.text) + '</label>';
-    }).join('');
+    }).join('') : '';
+
+    var physicalField = r.hasCase ?
+      '<div class="fld" style="margin-top:8px"><div class="fl">Physical count (floor)</div>' +
+      '<input type="number" id="physicalInput" class="inp" style="width:100%" placeholder="Enter physical count" value="' + (r.physical != null && r.physical !== '' ? r.physical : '') + '">' +
+      (r.physicalDelta != null ? '<div style="font-size:.72rem;color:var(--muted);margin-top:4px">Physical vs on-hand: ' + (r.physicalDelta > 0 ? '+' : '') + r.physicalDelta + '</div>' : '') +
+      '</div>' : '';
 
     var recon =
       '<div class="section"><div class="section-title">Reconciliation</div><div class="grid3">' +
       '<div class="fld"><div class="fl">On-hand (InfoPlus)</div><div class="fv big">' + (r.qty != null ? r.qty.toLocaleString() : 'n/a') + '</div></div>' +
       '<div class="fld"><div class="fl">METRC</div><div class="fv big" style="color:var(--metrc)">' + (r.metrc != null ? r.metrc.toLocaleString() : 'n/a') + '</div></div>' +
       '<div class="fld"><div class="fl">Variance</div><div class="fv big">' + fmtVar(r.variance) + '</div></div></div>' +
-      '<div class="fld" style="margin-top:8px"><div class="fl">Physical count (floor)</div>' +
-      '<input type="number" id="physicalInput" class="inp" style="width:100%" placeholder="Enter physical count" value="' + (r.physical != null && r.physical !== '' ? r.physical : '') + '">' +
-      (r.physicalDelta != null ? '<div style="font-size:.72rem;color:var(--muted);margin-top:4px">Physical vs on-hand: ' + (r.physicalDelta > 0 ? '+' : '') + r.physicalDelta + '</div>' : '') +
-      '</div></div>';
+      physicalField + '</div>';
 
-    $('detailBody').innerHTML =
-      '<div class="section">' + r.flags.map(function (f) { return '<span class="pill pill-' + f + '">' + f + '</span>'; }).join(' ') + '</div>' +
-      recon +
-      '<div class="section"><div class="section-title">Identity</div>' +
-      '<div class="fld"><div class="fl">METRC Tag</div><div class="fv mono">' + (r.tag ? esc(r.tag) + copyBtn(r.tag) : '—') + ' <button class="btn" id="btnLineage" style="margin-top:6px">Trace in METRC</button></div></div>' +
-      '<div class="fld"><div class="fl">SKU</div><div class="fv mono">' + esc(r.sku) + copyBtn(r.sku) + '</div></div>' +
-      '<div class="fld"><div class="fl">Batch</div><div class="fv mono">' + esc(r.batch || '—') + '</div></div>' +
-      '<div class="fld"><div class="fl">Notes</div><div class="fv" style="font-size:.76rem;color:var(--note)">' + esc(r.notes || '—') + '</div></div></div>' +
-      insightHtml + relatedHtml +
-      '<div class="section"><div class="section-title">Photo evidence</div>' +
-      '<label class="btn" style="cursor:pointer;margin-bottom:6px">Add photo<input type="file" id="photoInput" accept="image/*" capture="environment" multiple hidden></label>' +
-      '<div class="photo-grid" id="photoGrid"></div>' +
-      '<div class="photo-drop" id="photoDrop">Or drop images here (bin labels, floor photos, METRC screens)</div></div>' +
-      (r.status === 'clear' ? '' :
+    var reviewActions = '';
+    if (r.status === 'flagged') {
+      reviewActions = '<div class="section"><div class="section-title">Review</div>' +
+        '<p style="font-size:.76rem;color:var(--muted);margin-bottom:8px">This row is flagged but no investigation has been started. Browse freely — nothing is recorded until you choose.</p>' +
+        '<button class="btn primary" id="btnStartInvestigation" style="width:100%;margin-bottom:6px">Start investigation</button>' +
+        '<button class="btn" id="btnDismissFlag" style="width:100%">Not pursuing</button></div>';
+    } else if (r.status === 'dismissed') {
+      reviewActions = '<div class="section"><div class="section-title">Dismissed</div>' +
+        '<p style="font-size:.76rem;color:var(--muted);margin-bottom:8px">You chose not to pursue this flag. No archive record was created.</p>' +
+        '<button class="btn" id="btnReconsiderFlag" style="width:100%">Reconsider</button></div>';
+    } else if (r.status === 'clear') {
+      reviewActions = '<div class="section"><p style="font-size:.76rem;color:var(--muted)">No investigation flags on this row — browse only.</p></div>';
+    }
+
+    var investigationSection = r.hasCase ?
       '<div class="section"><div class="section-title">Investigation</div>' +
       '<select class="status-sel" id="statusSel">' +
       investigatorStatusOptions(r.status).map(function (s) {
@@ -1773,16 +1872,36 @@
       }).join('') + '</select>' +
       '<div class="section-title">Closure checklist</div><div class="checklist" id="checklist">' + checklistHtml + '</div>' +
       '<div class="section-title" style="margin-top:10px">Findings</div>' +
-      '<textarea class="findings" id="findingsBox" placeholder="Document what you verified, root cause, and resolution…">' + esc(c.findings || '') + '</textarea>' +
-      '<button class="btn" id="btnMarkReady" style="margin-top:8px;width:100%">Mark checklist complete</button></div>') +
+      '<textarea class="findings" id="findingsBox" placeholder="Document what you verified, root cause, and resolution…">' + esc((c && c.findings) || '') + '</textarea>' +
+      '<button class="btn" id="btnMarkReady" style="margin-top:8px;width:100%">Mark checklist complete</button>' +
+      (r.status !== 'closed' && r.status !== 'pending_approval' ?
+        '<button class="btn" id="btnAbandonCase" style="margin-top:6px;width:100%">Abandon investigation</button>' : '') +
+      '</div>' : '';
+
+    var photoSection = r.hasCase ?
+      '<div class="section"><div class="section-title">Photo evidence</div>' +
+      '<label class="btn" style="cursor:pointer;margin-bottom:6px">Add photo<input type="file" id="photoInput" accept="image/*" capture="environment" multiple hidden></label>' +
+      '<div class="photo-grid" id="photoGrid"></div>' +
+      '<div class="photo-drop" id="photoDrop">Or drop images here (bin labels, floor photos, METRC screens)</div></div>' : '';
+
+    var historySection = (c && c.history && c.history.length) ?
       '<div class="section"><div class="section-title">History</div><ul class="history" style="padding:0">' +
-      (c.history || []).slice().reverse().slice(0, 12).map(function (h) {
+      c.history.slice().reverse().slice(0, 12).map(function (h) {
         return '<li>' + new Date(h.at).toLocaleString() + ' — ' + esc(h.action) + (h.by ? ' <em>(' + esc(h.by) + ')</em>' : '') + '</li>';
-      }).join('') + '</ul></div>';
+      }).join('') + '</ul></div>' : '';
+
+    $('detailBody').innerHTML =
+      '<div class="section">' + (r.flags.length ? r.flags.map(function (f) { return '<span class="pill pill-' + f + '">' + f + '</span>'; }).join(' ') : '<span style="font-size:.76rem;color:var(--muted)">No flags</span>') + '</div>' +
+      recon +
+      '<div class="section"><div class="section-title">Identity</div>' +
+      '<div class="fld"><div class="fl">METRC Tag</div><div class="fv mono">' + (r.tag ? esc(r.tag) + copyBtn(r.tag) : '—') + ' <button class="btn" id="btnLineage" style="margin-top:6px">Trace in METRC</button></div></div>' +
+      '<div class="fld"><div class="fl">SKU</div><div class="fv mono">' + esc(r.sku) + copyBtn(r.sku) + '</div></div>' +
+      '<div class="fld"><div class="fl">Batch</div><div class="fv mono">' + esc(r.batch || '—') + '</div></div>' +
+      '<div class="fld"><div class="fl">Notes</div><div class="fv" style="font-size:.76rem;color:var(--note)">' + esc(r.notes || '—') + '</div></div></div>' +
+      insightHtml + relatedHtml + reviewActions + photoSection + investigationSection + historySection;
 
     bindDetailEvents(r, c);
-    if (r.status === 'clear') {
-      renderPhotoSection(r, c);
+    if (!r.hasCase) {
       renderTable();
       return;
     }
@@ -1871,6 +1990,14 @@
     if (btnApproveCase) btnApproveCase.onclick = function () { approveAndClose(r, c); };
     var btnReturnCase = $('btnReturnCase');
     if (btnReturnCase) btnReturnCase.onclick = function () { returnForRevision(r, c); };
+    var btnStart = $('btnStartInvestigation');
+    if (btnStart) btnStart.onclick = function () { startInvestigation(r); };
+    var btnDismiss = $('btnDismissFlag');
+    if (btnDismiss) btnDismiss.onclick = function () { dismissFlag(r); };
+    var btnReconsider = $('btnReconsiderFlag');
+    if (btnReconsider) btnReconsider.onclick = function () { reconsiderFlag(r); };
+    var btnAbandon = $('btnAbandonCase');
+    if (btnAbandon) btnAbandon.onclick = function () { abandonInvestigation(r); };
     var bl = $('btnLineage');
     if (bl) bl.onclick = function () { openLineageModal(r); };
     document.querySelectorAll('.related-item').forEach(function (el) {
@@ -1903,6 +2030,7 @@
 
   function updateClosureUI(r) {
     var c = cases[r.key];
+    if (!isActiveInvestigation(c) || !c.checklist) return;
     var done = c.checklist.filter(function (x) { return x.done; }).length;
     var total = c.checklist.length;
     $('checkProgress').style.width = (total ? Math.round(done / total * 100) : 0) + '%';
@@ -1923,6 +2051,13 @@
 
     if (clear) {
       $('closureHint').textContent = 'No investigation flags — this row does not need review.';
+      submitBtn.disabled = true;
+      return;
+    }
+    if (r.status === 'flagged' || r.status === 'dismissed') {
+      $('closureHint').textContent = r.status === 'flagged'
+        ? 'Flagged for review — start an investigation when you are ready.'
+        : 'Dismissed — no archive record was created.';
       submitBtn.disabled = true;
       return;
     }
@@ -1967,7 +2102,7 @@
     var el = $('dashContent');
     var rows = allRows();
     if (!rows.length) { el.innerHTML = '<div class="empty"><h2>Dashboard</h2><p>Load a workbook first.</p></div>'; return; }
-    var flagged = rows.filter(function (r) { return r.autoInvestigate; });
+    var flagged = rows.filter(function (r) { return r.autoInvestigate && r.status !== 'dismissed'; });
     var closed = flagged.filter(function (r) { return r.status === 'closed'; }).length;
     var variance = rows.filter(function (r) { return r.varianceMismatch; }).length;
     var ghost = rows.filter(function (r) { return r.isGhost; }).length;
@@ -2236,11 +2371,10 @@
   function exportOpenCases() {
     var lines = [];
     allRows().forEach(function (r) {
-      if (r.status !== 'closed' && r.autoInvestigate) {
-        var c = cases[r.key];
-        lines.push('[' + r.sheet + '] ' + r.address + ' | ' + r.sku + ' | ' + statusLabel(r.status) +
-          ' | var:' + (r.variance != null ? r.variance : 'n/a') + ' | ' + ((c && c.findings) || '(no findings)'));
-      }
+      var c = cases[r.key];
+      if (!isActiveInvestigation(c) || c.status === 'closed' || c.status === 'pending_approval') return;
+      lines.push('[' + r.sheet + '] ' + r.address + ' | ' + r.sku + ' | ' + statusLabel(r.status) +
+        ' | var:' + (r.variance != null ? r.variance : 'n/a') + ' | ' + ((c && c.findings) || '(no findings)'));
     });
     var text = lines.join('\n') || 'No open investigations.';
     navigator.clipboard.writeText(text).then(function () { toast('Copied ' + lines.length + ' open cases'); });
@@ -2460,8 +2594,7 @@
     });
   }
 
-  loadSnapshot();
-  syncWinsFromClosedCases();
+  migrateTrivialCases();
   if (workbook.sheetNames.length) {
     buildSkuMap();
     workbook.sheetNames.forEach(function (s) {
