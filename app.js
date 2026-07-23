@@ -905,7 +905,7 @@
     if (sourceType && sourceType !== 'auto' && SCHEMA_MAP[sourceType]) return sourceType;
     var h = headers.map(normHeader);
     if (h.indexOf('invetsigation notes') >= 0 || h.indexOf('outstanding pick quantity') >= 0) return 'picc';
-    if (h.some(function (x) { return x === 'label' || x === 'package label'; }) && h.some(function (x) { return x.indexOf('quantity') >= 0 || x === 'qty'; })) return 'metrc';
+    if (h.some(function (x) { return x === 'label' || x === 'package label' || x === 'tag'; }) && h.some(function (x) { return x.indexOf('quantity') >= 0 || x === 'qty'; })) return 'metrc';
     if (h.indexOf('item receipt location id') >= 0) return 'acreage';
     if (h.indexOf('warehouse') >= 0 && h.indexOf('warehouse location') >= 0 && h.indexOf('lob') < 0) return 'bloom';
     return 'standard';
@@ -1108,20 +1108,27 @@
 
   function ensureCase(r) {
     var prev = lastSnapshot[r.key];
-      if (!cases[r.key]) {
+    if (!cases[r.key]) {
       cases[r.key] = {
-        status: r.autoInvestigate ? 'open' : 'closed', findings: '', physical: null,
+        status: r.autoInvestigate ? 'open' : 'clear', findings: '', physical: null,
         photoIds: [],
         checklist: defaultChecklist(r),
-        history: [{ at: new Date().toISOString(), action: 'Case opened (auto-flagged)', by: auditor() }],
+        history: [{ at: new Date().toISOString(), action: r.autoInvestigate ? 'Case opened (auto-flagged)' : 'No investigation flags', by: auditor() }],
         closedAt: null
       };
-      if (!r.autoInvestigate) cases[r.key].status = 'closed';
-    } else if (!cases[r.key].checklist || !cases[r.key].checklist.length) {
-      cases[r.key].checklist = defaultChecklist(r);
-    } else if (prev && (cases[r.key].status === 'closed' || cases[r.key].status === 'pending_approval') && (prev.qty !== r.qty || prev.metrc !== r.metrc)) {
-      cases[r.key].status = 'open';
-      logAction(cases[r.key], 'Reopened — quantities changed on re-import', auditor());
+    } else {
+      if (cases[r.key].status === 'closed' && !cases[r.key].closedAt && !r.autoInvestigate) {
+        cases[r.key].status = 'clear';
+      }
+      if (!cases[r.key].checklist || !cases[r.key].checklist.length) {
+        cases[r.key].checklist = defaultChecklist(r);
+      } else if (r.autoInvestigate && cases[r.key].status === 'clear') {
+        cases[r.key].status = 'open';
+        logAction(cases[r.key], 'Opened — investigation flags detected', auditor());
+      } else if (prev && (cases[r.key].status === 'closed' || cases[r.key].status === 'pending_approval') && (prev.qty !== r.qty || prev.metrc !== r.metrc)) {
+        cases[r.key].status = 'open';
+        logAction(cases[r.key], 'Reopened — quantities changed on re-import', auditor());
+      }
     }
   }
 
@@ -1470,10 +1477,11 @@
   }
 
   function statusLabel(s) {
-    return { open: 'Open', in_progress: 'In progress', blocked: 'Blocked', ready: 'Ready', pending_approval: 'Awaiting approval', closed: 'Closed' }[s] || s;
+    return { open: 'Open', in_progress: 'In progress', blocked: 'Blocked', ready: 'Ready', pending_approval: 'Awaiting approval', closed: 'Closed', clear: 'No flags' }[s] || s;
   }
   function statusClass(s) {
     if (s === 'closed') return 'st-closed';
+    if (s === 'clear') return 'st-clear';
     if (s === 'pending_approval') return 'st-pending';
     if (s === 'in_progress') return 'st-progress';
     if (s === 'blocked') return 'st-blocked';
@@ -1499,9 +1507,10 @@
       var rows = workbook.sheets[name] || [];
       var label = name === ALL_SHEET ? 'All sources' : name;
       var cnt = rows.length;
-      var closed = rows.filter(function (r) { return r.status === 'closed'; }).length;
+      var flagged = rows.filter(function (r) { return r.autoInvestigate; }).length;
+      var closed = rows.filter(function (r) { return r.autoInvestigate && r.status === 'closed'; }).length;
       return '<button class="stab' + (name === activeSheet ? ' active' : '') + '" data-sheet="' + esc(name) + '">' +
-        esc(label) + ' <span style="opacity:.7">(' + (name === ALL_SHEET ? cnt : closed + '/' + cnt) + ')</span></button>';
+        esc(label) + ' <span style="opacity:.7">(' + (name === ALL_SHEET ? cnt : (flagged ? closed + '/' + flagged : cnt)) + ')</span></button>';
     }).join('');
     el.querySelectorAll('.stab').forEach(function (btn) {
       btn.onclick = function () {
@@ -1516,10 +1525,11 @@
   function renderSheetProgress() {
     $('sheetProgress').innerHTML = workbook.sheetNames.map(function (name) {
       var rows = workbook.sheets[name] || [];
-      var flagged = rows.filter(function (r) { return r.autoInvestigate; }).length;
-      var closed = rows.filter(function (r) { return r.status === 'closed'; }).length;
-      var pct = flagged ? Math.round(closed / flagged * 100) : 100;
-      return '<div><strong>' + esc(name) + '</strong>: ' + closed + '/' + flagged + ' closed (' + pct + '%)</div>';
+      var flagged = rows.filter(function (r) { return r.autoInvestigate; });
+      var closed = flagged.filter(function (r) { return r.status === 'closed'; }).length;
+      if (!flagged.length) return '<div><strong>' + esc(name) + '</strong>: no flagged rows</div>';
+      var pct = Math.round(closed / flagged.length * 100);
+      return '<div><strong>' + esc(name) + '</strong>: ' + closed + '/' + flagged.length + ' closed (' + pct + '%)</div>';
     }).join('');
   }
 
@@ -1531,7 +1541,7 @@
     else if (activeQueue === 'blocked') filtered = rows.filter(function (r) { return r.status === 'blocked'; });
     else if (activeQueue === 'ready') filtered = rows.filter(function (r) { return r.readyToClose && r.status !== 'closed' && r.status !== 'pending_approval'; });
     else if (activeQueue === 'pending') filtered = rows.filter(function (r) { return r.status === 'pending_approval'; });
-    else if (activeQueue === 'closed') filtered = rows.filter(function (r) { return r.status === 'closed'; });
+    else if (activeQueue === 'closed') filtered = rows.filter(function (r) { return r.status === 'closed' && r.closedAt; });
     else filtered = rows;
 
     var q = $('search').value.trim().toLowerCase();
@@ -1615,7 +1625,7 @@
     $('qBlocked').textContent = rows.filter(function (r) { return r.status === 'blocked'; }).length;
     $('qReady').textContent = rows.filter(function (r) { return r.readyToClose && r.status !== 'closed' && r.status !== 'pending_approval'; }).length;
     $('qPending').textContent = rows.filter(function (r) { return r.status === 'pending_approval'; }).length;
-    $('qClosed').textContent = rows.filter(function (r) { return r.status === 'closed'; }).length;
+    $('qClosed').textContent = rows.filter(function (r) { return r.status === 'closed' && r.closedAt; }).length;
     $('qAll').textContent = rows.length;
   }
 
@@ -1708,7 +1718,7 @@
     $('detailPanel').classList.add('open');
     $('detailTitle').textContent = r.product;
     $('detailSub').textContent = r.sheet + ' · ' + r.address + (r.batch ? ' · ' + r.batch : '');
-    $('closureBar').style.display = '';
+    $('closureBar').style.display = r.status === 'clear' ? 'none' : '';
 
     var related = findRelated(r);
     var relatedHtml = related.length ? '<div class="section"><div class="section-title">Related records</div>' +
@@ -1755,6 +1765,7 @@
       '<label class="btn" style="cursor:pointer;margin-bottom:6px">Add photo<input type="file" id="photoInput" accept="image/*" capture="environment" multiple hidden></label>' +
       '<div class="photo-grid" id="photoGrid"></div>' +
       '<div class="photo-drop" id="photoDrop">Or drop images here (bin labels, floor photos, METRC screens)</div></div>' +
+      (r.status === 'clear' ? '' :
       '<div class="section"><div class="section-title">Investigation</div>' +
       '<select class="status-sel" id="statusSel">' +
       investigatorStatusOptions(r.status).map(function (s) {
@@ -1763,13 +1774,18 @@
       '<div class="section-title">Closure checklist</div><div class="checklist" id="checklist">' + checklistHtml + '</div>' +
       '<div class="section-title" style="margin-top:10px">Findings</div>' +
       '<textarea class="findings" id="findingsBox" placeholder="Document what you verified, root cause, and resolution…">' + esc(c.findings || '') + '</textarea>' +
-      '<button class="btn" id="btnMarkReady" style="margin-top:8px;width:100%">Mark checklist complete</button></div>' +
+      '<button class="btn" id="btnMarkReady" style="margin-top:8px;width:100%">Mark checklist complete</button></div>') +
       '<div class="section"><div class="section-title">History</div><ul class="history" style="padding:0">' +
       (c.history || []).slice().reverse().slice(0, 12).map(function (h) {
         return '<li>' + new Date(h.at).toLocaleString() + ' — ' + esc(h.action) + (h.by ? ' <em>(' + esc(h.by) + ')</em>' : '') + '</li>';
       }).join('') + '</ul></div>';
 
     bindDetailEvents(r, c);
+    if (r.status === 'clear') {
+      renderPhotoSection(r, c);
+      renderTable();
+      return;
+    }
     if (r.status === 'pending_approval' && !isLeader()) {
       var fb = $('findingsBox');
       if (fb) fb.readOnly = true;
@@ -1787,7 +1803,8 @@
   }
 
   function bindDetailEvents(r, c) {
-    $('physicalInput').onchange = function () {
+    var physicalInput = $('physicalInput');
+    if (physicalInput) physicalInput.onchange = function () {
       var v = this.value.trim();
       c.physical = v === '' ? null : parseNum(v);
       logAction(c, 'Physical count set to ' + (c.physical != null ? c.physical : 'cleared'), auditor());
@@ -1795,7 +1812,8 @@
       applyCaseToRow(r);
       openDetail(r.key);
     };
-    $('statusSel').onchange = function () {
+    var statusSel = $('statusSel');
+    if (statusSel) statusSel.onchange = function () {
       var v = this.value;
       if (v === 'closed' && !isLeader()) {
         alert('Only a signed-in leader can close investigations. Submit for approval when your work is complete.');
@@ -1818,7 +1836,8 @@
       renderTabs();
       renderSheetProgress();
     };
-    $('findingsBox').oninput = function () {
+    var findingsBox = $('findingsBox');
+    if (findingsBox) findingsBox.oninput = function () {
       c.findings = this.value;
       saveCases();
       applyCaseToRow(r);
@@ -1835,7 +1854,8 @@
         renderTable();
       };
     });
-    $('btnMarkReady').onclick = function () {
+    var btnMarkReady = $('btnMarkReady');
+    if (btnMarkReady) btnMarkReady.onclick = function () {
       c.checklist.forEach(function (x) { x.done = true; });
       logAction(c, 'Checklist marked complete', auditor());
       saveCases();
@@ -1843,10 +1863,14 @@
       updateClosureUI(r);
       openDetail(r.key);
     };
-    $('btnSubmitCase').onclick = function () { submitForApproval(r, c); };
-    $('btnWithdrawCase').onclick = function () { withdrawSubmission(r, c); };
-    $('btnApproveCase').onclick = function () { approveAndClose(r, c); };
-    $('btnReturnCase').onclick = function () { returnForRevision(r, c); };
+    var btnSubmitCase = $('btnSubmitCase');
+    if (btnSubmitCase) btnSubmitCase.onclick = function () { submitForApproval(r, c); };
+    var btnWithdrawCase = $('btnWithdrawCase');
+    if (btnWithdrawCase) btnWithdrawCase.onclick = function () { withdrawSubmission(r, c); };
+    var btnApproveCase = $('btnApproveCase');
+    if (btnApproveCase) btnApproveCase.onclick = function () { approveAndClose(r, c); };
+    var btnReturnCase = $('btnReturnCase');
+    if (btnReturnCase) btnReturnCase.onclick = function () { returnForRevision(r, c); };
     var bl = $('btnLineage');
     if (bl) bl.onclick = function () { openLineageModal(r); };
     document.querySelectorAll('.related-item').forEach(function (el) {
@@ -1889,6 +1913,7 @@
     var canSubmit = canClose(c);
     var pending = r.status === 'pending_approval';
     var closed = r.status === 'closed';
+    var clear = r.status === 'clear';
     var leader = isLeader();
 
     submitBtn.style.display = 'none';
@@ -1896,6 +1921,11 @@
     approveBtn.style.display = 'none';
     returnBtn.style.display = 'none';
 
+    if (clear) {
+      $('closureHint').textContent = 'No investigation flags — this row does not need review.';
+      submitBtn.disabled = true;
+      return;
+    }
     if (closed) {
       $('closureHint').textContent = 'Investigation closed' + (c.approvedBy ? ' · Approved by ' + c.approvedBy : '');
       submitBtn.disabled = true;
@@ -2439,6 +2469,7 @@
     });
     rebuildAllSourcesSheet();
     (workbook.sheets[ALL_SHEET] || []).forEach(enrichRow);
+    saveCases();
     updateLoadLabel();
   }
   renderSourceList();
