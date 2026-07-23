@@ -14,7 +14,7 @@
   var importSources = loadImportSources();
   var pendingImport = null;
   var activeSheet = '';
-  var activeQueue = 'needs';
+  var activeQueue = 'all';
   var activeView = 'investigate';
   var filtered = [];
   var pageRows = [];
@@ -460,21 +460,6 @@
   function sealCase(r, c) {
     if (c.status !== 'closed') return;
     if (!c.closedAt) c.closedAt = new Date().toISOString();
-    archiveWin(r, c);
-  }
-  function syncWinsFromClosedCases() {
-    var added = 0;
-    Object.keys(cases).forEach(function (key) {
-      var c = cases[key];
-      if (c.status !== 'closed' || !c.closedAt || c.archivedWinId) return;
-      var r = findRowAnywhere(key);
-      if (!r) {
-        r = { key: key, product: '—', address: '', sku: key.split('|')[2] || '', tag: '', batch: '', qty: null, metrc: null, variance: null, flags: [], priority: 0, sheet: '' };
-      }
-      archiveWin(r, c, true);
-      added++;
-    });
-    if (added) saveWins();
   }
   function findRowAnywhere(key) {
     var rows = activeRows();
@@ -534,7 +519,7 @@
     el.innerHTML =
       '<div class="impact-hero">' +
       '<h2>Investigation Impact — ' + stats.year + '</h2>' +
-      '<p>Permanent record of resolved discrepancies. Wins persist even when inventory data is cleared or re-imported.</p>' +
+      '<p>Opt-in record of resolved investigations. Nothing is archived unless you explicitly check "Record in Impact" when closing.</p>' +
       '</div>' +
       '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">' +
       '<button class="btn primary" id="btnImpactReport">Download management report</button>' +
@@ -563,7 +548,7 @@
     var tbody = $('winsTableBody');
     var recent = wins.slice().sort(function (a, b) { return b.closedAt.localeCompare(a.closedAt); }).slice(0, 50);
     if (!recent.length) {
-      tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:24px">No wins recorded yet. Close investigations with findings to build your track record.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:24px">No wins recorded yet. Check "Record in Impact" when approving a closure to add one.</td></tr>';
     } else {
       tbody.innerHTML = recent.map(function (w) {
         var v = w.variance != null ? ((w.variance > 0 ? '+' : '') + w.variance) : '—';
@@ -819,18 +804,28 @@
   function approveAndClose(r, c) {
     if (!isLeader()) { toast('Leader sign-in required'); return; }
     if (c.status !== 'pending_approval') return;
+    var recordImpact = $('recordImpactCheck') && $('recordImpactCheck').checked;
     c.status = 'closed';
     c.closedAt = new Date().toISOString();
     c.approvedBy = leaderDisplayName();
-    logAction(c, 'Approved and closed by leader', c.approvedBy);
+    logAction(c, 'Approved and closed by leader' + (recordImpact ? ' · recorded in Impact' : ''), c.approvedBy);
     sealCase(r, c);
+    if (recordImpact) archiveWin(r, c);
     saveCases();
     applyCaseToRow(r);
     applyQueue();
     renderTabs();
     renderSheetProgress();
     updateClosureUI(r);
-    toast('Case approved and closed — recorded in Impact');
+    toast(recordImpact ? 'Case closed and recorded in Impact' : 'Case closed (not archived to Impact)');
+  }
+
+  function recordClosedCaseToImpact(r, c) {
+    if (!r || !c || c.status !== 'closed' || !c.closedAt) return;
+    if (c.archivedWinId) { toast('Already recorded in Impact'); return; }
+    archiveWin(r, c);
+    saveCases();
+    updateClosureUI(r);
   }
   function returnForRevision(r, c) {
     if (!isLeader()) { toast('Leader sign-in required'); return; }
@@ -1374,10 +1369,18 @@
     else if (!activeSheet || !workbook.sheets[activeSheet]) activeSheet = workbook.sheetNames[0] || '';
     updateLoadLabel();
     renderTabs();
+    var rows = allRows();
+    var flagged = rows.filter(function (r) { return r.status === 'flagged'; }).length;
+    setActiveQueue(flagged ? 'needs' : 'all');
     applyQueue();
     renderSheetProgress();
     renderSourceList();
     refreshActiveView();
+    if (rows.length) {
+      toast(flagged
+        ? (rows.length + ' record' + (rows.length === 1 ? '' : 's') + ' · ' + flagged + ' flagged for review')
+        : (rows.length + ' record' + (rows.length === 1 ? '' : 's') + ' loaded — no flags, showing all'));
+    }
   }
 
   function applyImport(opts) {
@@ -1549,8 +1552,15 @@
     }
   }
 
+  function setActiveQueue(queue) {
+    activeQueue = queue;
+    document.querySelectorAll('.queue-btn').forEach(function (b) {
+      b.classList.toggle('active', b.getAttribute('data-queue') === queue);
+    });
+  }
+
   function clearAllData() {
-    if (!confirm('Clear imported inventory data and open cases? Your Impact wins archive will be kept. Export session first if needed.')) return;
+    if (!confirm('Clear imported inventory data and investigation cases?\n\nImpact archive is separate — use Clear wins archive on the Impact tab if you want to remove that too.')) return;
     workbook = { sheets: {}, sheetNames: [], fileName: '' };
     cases = {};
     importSources = [];
@@ -1998,6 +2008,8 @@
     if (btnReconsider) btnReconsider.onclick = function () { reconsiderFlag(r); };
     var btnAbandon = $('btnAbandonCase');
     if (btnAbandon) btnAbandon.onclick = function () { abandonInvestigation(r); };
+    var btnRecordImpact = $('btnRecordImpact');
+    if (btnRecordImpact) btnRecordImpact.onclick = function () { recordClosedCaseToImpact(r, c); };
     var bl = $('btnLineage');
     if (bl) bl.onclick = function () { openLineageModal(r); };
     document.querySelectorAll('.related-item').forEach(function (el) {
@@ -2038,6 +2050,8 @@
     var withdrawBtn = $('btnWithdrawCase');
     var approveBtn = $('btnApproveCase');
     var returnBtn = $('btnReturnCase');
+    var recordWrap = $('recordImpactWrap');
+    var recordBtn = $('btnRecordImpact');
     var canSubmit = canClose(c);
     var pending = r.status === 'pending_approval';
     var closed = r.status === 'closed';
@@ -2048,6 +2062,8 @@
     withdrawBtn.style.display = 'none';
     approveBtn.style.display = 'none';
     returnBtn.style.display = 'none';
+    if (recordWrap) recordWrap.style.display = 'none';
+    if (recordBtn) recordBtn.style.display = 'none';
 
     if (clear) {
       $('closureHint').textContent = 'No investigation flags — this row does not need review.';
@@ -2062,8 +2078,10 @@
       return;
     }
     if (closed) {
-      $('closureHint').textContent = 'Investigation closed' + (c.approvedBy ? ' · Approved by ' + c.approvedBy : '');
+      $('closureHint').textContent = 'Investigation closed' + (c.approvedBy ? ' · Approved by ' + c.approvedBy : '') +
+        (c.archivedWinId ? ' · Recorded in Impact' : ' · Not archived to Impact');
       submitBtn.disabled = true;
+      if (!c.archivedWinId && recordBtn) recordBtn.style.display = '';
       return;
     }
     if (pending) {
@@ -2073,6 +2091,7 @@
         $('closureHint').textContent = submitted + ' — review and approve or return for revision.';
         approveBtn.style.display = '';
         returnBtn.style.display = '';
+        if (recordWrap) recordWrap.style.display = '';
       } else {
         $('closureHint').textContent = submitted + ' — awaiting leader approval.';
         withdrawBtn.style.display = '';
@@ -2402,9 +2421,7 @@
   function bindEvents() {
     document.querySelectorAll('.queue-btn').forEach(function (btn) {
       btn.onclick = function () {
-        document.querySelectorAll('.queue-btn').forEach(function (b) { b.classList.remove('active'); });
-        btn.classList.add('active');
-        activeQueue = btn.getAttribute('data-queue');
+        setActiveQueue(btn.getAttribute('data-queue'));
         applyQueue();
       };
     });
