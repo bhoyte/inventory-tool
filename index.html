@@ -89,6 +89,9 @@ tr.closed td{opacity:.55}
 .st-ready{background:rgba(245,158,11,.14);color:var(--warn)}
 .st-pending{background:rgba(168,85,247,.16);color:var(--purple)}
 .st-closed{background:rgba(34,197,94,.14);color:var(--ok)}
+.st-clear{background:rgba(139,149,173,.12);color:var(--faint)}
+.st-flagged{background:rgba(245,158,11,.14);color:var(--warn)}
+.st-dismissed{background:rgba(139,149,173,.1);color:var(--muted)}
 .closure-actions{display:flex;flex-direction:column;gap:6px;margin-top:8px}
 .closure-actions .btn{width:100%}
 .btn.leader-on{border-color:var(--ok);color:var(--ok)}
@@ -256,13 +259,13 @@ body.compact td{padding:3px 7px}body.compact th{padding:4px 7px}
     <div class="main">
       <aside class="sidebar">
         <h3>Queues</h3>
-        <button class="queue-btn active" data-queue="needs"><span class="badge" id="qNeeds">0</span><div class="label">Needs investigation</div><div class="sub">Auto-flagged · not started</div></button>
+        <button class="queue-btn active" data-queue="all"><span class="badge" id="qAll">0</span><div class="label">All records</div><div class="sub">Browse imported data</div></button>
+        <button class="queue-btn" data-queue="needs"><span class="badge" id="qNeeds">0</span><div class="label">Needs review</div><div class="sub">Flagged · opt in to investigate</div></button>
         <button class="queue-btn" data-queue="progress"><span class="badge" id="qProgress">0</span><div class="label">In progress</div><div class="sub">Actively being worked</div></button>
         <button class="queue-btn" data-queue="blocked"><span class="badge" id="qBlocked">0</span><div class="label">Blocked</div><div class="sub">Waiting on info</div></button>
         <button class="queue-btn" data-queue="ready"><span class="badge" id="qReady">0</span><div class="label">Ready to submit</div><div class="sub">Checklist complete · eligible for approval</div></button>
         <button class="queue-btn" data-queue="pending"><span class="badge" id="qPending">0</span><div class="label">Awaiting approval</div><div class="sub">Submitted · leader must sign off</div></button>
-        <button class="queue-btn" data-queue="closed"><span class="badge" id="qClosed">0</span><div class="label">Closed</div><div class="sub">Leader approved · sealed</div></button>
-        <button class="queue-btn" data-queue="all"><span class="badge" id="qAll">0</span><div class="label">All records</div><div class="sub">Full sheet view</div></button>
+        <button class="queue-btn" data-queue="closed"><span class="badge" id="qClosed">0</span><div class="label">Closed</div><div class="sub">Leader approved</div></button>
         <h3 style="margin-top:14px">Sheet progress</h3>
         <div id="sheetProgress" style="font-size:.72rem;color:var(--muted);line-height:1.5"></div>
         <h3 style="margin-top:14px">Data sources</h3>
@@ -331,10 +334,14 @@ body.compact td{padding:3px 7px}body.compact th{padding:4px 7px}
           <div class="hint" id="closureHint"></div>
           <div class="progress-ring"><div id="checkProgress" style="width:0%"></div></div>
           <div class="closure-actions" id="closureActions">
+            <label id="recordImpactWrap" style="display:none;font-size:.72rem;color:var(--muted);margin-bottom:6px;cursor:pointer">
+              <input type="checkbox" id="recordImpactCheck"> Record in Impact report (optional)
+            </label>
             <button class="btn primary" id="btnSubmitCase" disabled>Submit for approval</button>
             <button class="btn" id="btnWithdrawCase" style="display:none">Withdraw submission</button>
             <button class="btn primary" id="btnApproveCase" style="display:none">Approve &amp; close</button>
             <button class="btn" id="btnReturnCase" style="display:none">Return for revision</button>
+            <button class="btn" id="btnRecordImpact" style="display:none">Record in Impact</button>
           </div>
         </div>
       </aside>
