@@ -915,13 +915,101 @@
   }
   function copyBtn(val) { return '<button class="copy-btn" data-copy="' + esc(val) + '">copy</button>'; }
   function normHeader(h) { return String(h || '').trim().toLowerCase(); }
+
+  var HEADER_HINTS = [
+    'tag', 'label', 'package label', 'location', 'sublocation', 'item', 'quantity', 'qty', 'units',
+    'sku', 'batch', 'production batch', 'packaged date', 'received date', 'metrc', 'current quantity',
+    'warehouse location', 'item description', 'product', 'category', 'strain', 'unit of measure'
+  ];
+
+  function sheetToTable(sheet) {
+    if (!sheet || !sheet['!ref']) return [];
+    var range = XLSX.utils.decode_range(sheet['!ref']);
+    var rows = [];
+    for (var R = range.s.r; R <= range.e.r; R++) {
+      var row = [];
+      for (var C = range.s.c; C <= range.e.c; C++) {
+        var ref = XLSX.utils.encode_cell({ r: R, c: C });
+        var cell = sheet[ref];
+        if (!cell) row.push('');
+        else if (cell.w != null) row.push(String(cell.w));
+        else if (cell.v != null) row.push(String(cell.v));
+        else row.push('');
+      }
+      rows.push(row);
+    }
+    return rows;
+  }
+
+  function padTableRows(arr) {
+    var maxCol = 0;
+    (arr || []).forEach(function (row) {
+      if (!row) return;
+      for (var c = row.length - 1; c >= 0; c--) {
+        if (row[c] !== undefined && row[c] !== null && String(row[c]).trim() !== '') {
+          maxCol = Math.max(maxCol, c);
+          break;
+        }
+      }
+    });
+    return (arr || []).map(function (row) {
+      var out = [];
+      for (var c = 0; c <= maxCol; c++) {
+        var v = row && row[c];
+        out.push(v === undefined || v === null ? '' : String(v));
+      }
+      return out;
+    });
+  }
+
+  function scoreHeaderRow(row) {
+    if (!row || !row.length) return 0;
+    var norms = row.map(normHeader).filter(Boolean);
+    if (norms.length < 2) return norms.indexOf('tag') >= 0 ? 2 : 0;
+    var score = 0;
+    norms.forEach(function (h) {
+      HEADER_HINTS.forEach(function (hint) {
+        if (h === hint || h.indexOf(hint) >= 0) score++;
+      });
+    });
+    return score + Math.min(norms.length, 12);
+  }
+
+  function findHeaderRowIndex(table) {
+    var best = { idx: 0, score: 0 };
+    var limit = Math.min(table.length, 25);
+    for (var i = 0; i < limit; i++) {
+      var s = scoreHeaderRow(table[i]);
+      if (s > best.score) best = { idx: i, score: s };
+    }
+    return best.score >= 3 ? best.idx : 0;
+  }
+
+  function normalizeImportTable(arr) {
+    var table = padTableRows(arr);
+    if (!table.length) return { headers: [], rows: [], headerIndex: 0 };
+    var headerIndex = findHeaderRowIndex(table);
+    var headers = table[headerIndex].map(function (h) { return String(h || '').trim(); });
+    var rows = table.slice(headerIndex + 1).filter(function (row) {
+      return row && row.some(function (c) { return String(c || '').trim(); });
+    });
+    return { headers: headers, rows: rows, headerIndex: headerIndex };
+  }
+
+  function buildImportPreview(norm) {
+    var cols = norm.headers.filter(Boolean).length;
+    var preview = norm.rows.length + ' rows · ' + cols + ' column' + (cols === 1 ? '' : 's');
+    if (cols) preview += ': ' + norm.headers.filter(Boolean).slice(0, 8).join(', ');
+    if (norm.headers.length > 8) preview += '…';
+    if (norm.headerIndex > 0) preview += ' · header on row ' + (norm.headerIndex + 1);
+    return preview;
+  }
+
   function detectSchema(headers, sourceType) {
     if (sourceType && sourceType !== 'auto' && SCHEMA_MAP[sourceType]) return sourceType;
-    var h = headers.map(normHeader);
+    var h = headers.map(normHeader).filter(Boolean);
     if (h.indexOf('invetsigation notes') >= 0 || h.indexOf('outstanding pick quantity') >= 0) return 'picc';
-    if (h.some(function (x) { return x === 'label' || x === 'package label' || x === 'tag'; }) &&
-        (h.some(function (x) { return x.indexOf('quantity') >= 0 || x === 'qty' || x === 'units'; }) ||
-         h.some(function (x) { return x === 'item' || x.indexOf('item ') === 0; }))) return 'metrc';
+    if (h.some(function (x) { return x === 'label' || x === 'package label' || x === 'tag'; })) return 'metrc';
     if (h.indexOf('item receipt location id') >= 0) return 'acreage';
     if (h.indexOf('warehouse') >= 0 && h.indexOf('warehouse location') >= 0 && h.indexOf('lob') < 0) return 'bloom';
     return 'standard';
@@ -1023,15 +1111,42 @@
   function autoColumnMap(headers, schemaKey) {
     var schema = SCHEMA_MAP[schemaKey] || SCHEMA_MAP.stakeholder;
     var hmap = {};
-    headers.forEach(function (hdr) { hmap[normHeader(hdr)] = hdr; });
+    var normList = [];
+    headers.forEach(function (hdr) {
+      var n = normHeader(hdr);
+      if (n) { hmap[n] = hdr; normList.push(n); }
+    });
+    function findCol(key) {
+      if (hmap[key]) return hmap[key];
+      for (var i = 0; i < normList.length; i++) {
+        if (normList[i].indexOf(key) === 0 || key.indexOf(normList[i]) === 0) return hmap[normList[i]];
+      }
+      return null;
+    }
     var mapping = {};
     CANONICAL_FIELDS.forEach(function (field) {
       var keys = schema[field.id] || [];
       for (var i = 0; i < keys.length; i++) {
-        if (hmap[keys[i]]) { mapping[field.id] = hmap[keys[i]]; break; }
+        var col = findCol(keys[i]);
+        if (col) { mapping[field.id] = col; break; }
       }
     });
     return mapping;
+  }
+
+  function cleanupEmptySheets() {
+    var changed = false;
+    workbook.sheetNames.slice().forEach(function (name) {
+      if (name === ALL_SHEET) return;
+      if ((workbook.sheets[name] || []).length) return;
+      delete workbook.sheets[name];
+      workbook.sheetNames = workbook.sheetNames.filter(function (n) { return n !== name; });
+      changed = true;
+    });
+    if (changed) {
+      rebuildAllSourcesSheet();
+      saveWorkbook();
+    }
   }
 
   function uniqueSheetName(base) {
@@ -1358,7 +1473,9 @@
 
   function parseRawTable(arr, sheetName, opts) {
     if (!arr || !arr.length) return { headers: [], rows: [], mapping: {} };
-    var headers = arr[0].map(function (h) { return String(h || ''); });
+    var norm = normalizeImportTable(arr);
+    var headers = norm.headers;
+    if (!headers.length) return { headers: [], rows: [], mapping: {} };
     var schema = detectSchema(headers, opts.sourceType);
     var mapping = opts.mapping || autoColumnMap(headers, schema);
     var meta = {
@@ -1366,12 +1483,11 @@
       importedAt: opts.importedAt, mapping: opts.useMapping ? mapping : null
     };
     var rows = [];
-    for (var i = 1; i < arr.length; i++) {
-      if (!arr[i] || !arr[i].some(function (c) { return String(c).trim(); })) continue;
-      var mapped = mapRow(arr[i], headers, schema, sheetName, meta);
+    for (var i = 0; i < norm.rows.length; i++) {
+      var mapped = mapRow(norm.rows[i], headers, schema, sheetName, meta);
       if (mapped) rows.push(mapped);
     }
-    return { headers: headers, schema: schema, mapping: mapping, rows: rows };
+    return { headers: headers, schema: schema, mapping: mapping, rows: rows, skipped: norm.rows.length - rows.length };
   }
 
   function rebuildAllSourcesSheet() {
@@ -1437,6 +1553,7 @@
 
     function ingestRows(sheetName, parsed) {
       var rows = parsed.rows || parsed;
+      if (!rows.length) return null;
       if (opts.mode === 'add') {
         var tab = uniqueSheetName(opts.sheetName || sheetName);
         workbook.sheets[tab] = rows;
@@ -1474,10 +1591,17 @@
     var lastTab = activeSheet;
     if (opts.workbookSheets) {
       Object.keys(opts.workbookSheets).forEach(function (sname) {
-        lastTab = ingestRows(sname, opts.workbookSheets[sname]);
+        var tab = ingestRows(sname, opts.workbookSheets[sname]);
+        if (tab) lastTab = tab;
       });
     } else {
-      lastTab = ingestRows(opts.sheetName, { rows: opts.rows });
+      var tab = ingestRows(opts.sheetName, { rows: opts.rows });
+      if (tab) lastTab = tab;
+    }
+
+    if (!totalAdded && !totalMerged) {
+      toast('No records imported — check the preview shows all columns, or map columns manually.');
+      return;
     }
 
     saveImportSources();
@@ -1512,7 +1636,9 @@
     if ($('columnMapHint')) {
       $('columnMapHint').textContent = src === 'metrc'
         ? 'METRC export detected — verify column mapping below if fields look empty after import.'
-        : '';
+        : (pendingImport && pendingImport.headers && pendingImport.headers.length < 4
+          ? 'Few columns detected — check mapping or re-export from Metrc as CSV.'
+          : '');
     }
   }
 
@@ -1545,17 +1671,30 @@
       sheetName: $('importSheetName').value.trim() || uniqueSheetName(pendingImport.file),
       mergeKey: $('importMergeKey').value,
       mapping: mapping,
-      useMapping: sourcePick === 'stakeholder' || sourcePick === 'metrc' || mode === 'merge',
+      useMapping: sourcePick === 'stakeholder' || sourcePick === 'metrc' || mode === 'merge' || pendingImport.headers.length < 4,
       importedAt: new Date().toISOString()
     };
 
+    var parsed;
     if (pendingImport.workbookSheets) {
       opts.workbookSheets = {};
       Object.keys(pendingImport.workbookSheets).forEach(function (sname) {
         opts.workbookSheets[sname] = parseRawTable(pendingImport.workbookSheets[sname], sname, opts);
       });
+      parsed = opts.workbookSheets[Object.keys(opts.workbookSheets)[0]];
     } else {
-      opts.rows = parseRawTable(pendingImport.raw, opts.sheetName, opts).rows;
+      parsed = parseRawTable(pendingImport.raw, opts.sheetName, opts);
+      opts.rows = parsed.rows;
+    }
+
+    if (!parsed || !parsed.rows.length) {
+      var hint = parsed && parsed.headers.length
+        ? ('Found ' + parsed.headers.length + ' column(s) but 0 importable rows' + (parsed.skipped ? ' (' + parsed.skipped + ' skipped)' : '') + '.')
+        : 'No columns detected.';
+      toast(hint + ' Set source type to METRC and verify column mapping.');
+      renderColumnMapper();
+      updateImportModeUI();
+      return;
     }
 
     $('importModal').classList.remove('show');
@@ -1563,25 +1702,36 @@
     applyImport(opts);
   }
 
+  function prepareImportPayload(arr) {
+    var norm = normalizeImportTable(arr);
+    return {
+      raw: norm.rows.length ? [norm.headers].concat(norm.rows) : [norm.headers],
+      headers: norm.headers,
+      norm: norm,
+      preview: buildImportPreview(norm)
+    };
+  }
+
   function parseFileToPending(file, content, isBinary) {
-    var wb = XLSX.read(content, { type: isBinary ? 'array' : 'string' });
+    var wb = XLSX.read(content, { type: isBinary ? 'array' : 'string', cellDates: true, cellText: true });
     var isCsv = file.name.toLowerCase().endsWith('.csv');
     var payload = { file: file.name, isCsv: isCsv, isWorkbook: !isCsv && wb.SheetNames.length > 1 };
 
     if (!isCsv && wb.SheetNames.length > 1) {
       payload.workbookSheets = {};
       wb.SheetNames.forEach(function (sname) {
-        payload.workbookSheets[sname] = XLSX.utils.sheet_to_json(wb.Sheets[sname], { header: 1, defval: '' });
+        payload.workbookSheets[sname] = sheetToTable(wb.Sheets[sname]);
       });
-      var first = payload.workbookSheets[wb.SheetNames[0]];
-      payload.headers = first[0].map(String);
-      payload.raw = first;
-      payload.preview = wb.SheetNames.length + ' sheets: ' + wb.SheetNames.join(', ');
+      var first = prepareImportPayload(payload.workbookSheets[wb.SheetNames[0]]);
+      payload.raw = first.raw;
+      payload.headers = first.headers;
+      payload.preview = wb.SheetNames.length + ' sheets: ' + wb.SheetNames.join(', ') + ' · ' + first.preview;
     } else {
-      var arr = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '' });
-      payload.raw = arr;
-      payload.headers = arr[0] ? arr[0].map(String) : [];
-      payload.preview = (arr.length - 1) + ' rows · columns: ' + payload.headers.slice(0, 8).join(', ');
+      var arr = sheetToTable(wb.Sheets[wb.SheetNames[0]]);
+      var prep = prepareImportPayload(arr);
+      payload.raw = prep.raw;
+      payload.headers = prep.headers;
+      payload.preview = prep.preview;
     }
     payload.detectedType = detectSchema(payload.headers, 'auto');
     openImportModal(payload);
@@ -2660,6 +2810,7 @@
   }
 
   migrateTrivialCases();
+  cleanupEmptySheets();
   if (workbook.sheetNames.length) {
     buildSkuMap();
     workbook.sheetNames.forEach(function (s) {
