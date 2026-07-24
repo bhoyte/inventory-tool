@@ -916,6 +916,32 @@
   function copyBtn(val) { return '<button class="copy-btn" data-copy="' + esc(val) + '">copy</button>'; }
   function normHeader(h) { return String(h || '').trim().toLowerCase(); }
 
+  function isMetrcTagValue(v) {
+    if (v == null || v === '') return false;
+    return /^1A4[\dA-Z]{15,}$/i.test(String(v).replace(/[\s-]/g, ''));
+  }
+  function looksLikeDataCell(v) {
+    if (v == null || v === '') return false;
+    var t = String(v).trim();
+    if (isMetrcTagValue(t)) return true;
+    if (/^\d+(\.\d+)?\s*(ea|each|units?|g|grams?|oz|lb|mg|ml|pc|pcs)\b/i.test(t)) return true;
+    if (/^\d{1,2}\/\d{1,2}\/\d{2,4}$/.test(t)) return true;
+    return false;
+  }
+  function headerColumnMatch(headerNorm, key) {
+    if (!headerNorm || !key) return false;
+    if (headerNorm === key) return true;
+    if (headerNorm.indexOf(key) === 0) {
+      var next = headerNorm.charAt(key.length);
+      return !next || /[\s_\-\/]/.test(next);
+    }
+    if (key.indexOf(headerNorm) === 0) {
+      var next2 = key.charAt(headerNorm.length);
+      return !next2 || /[\s_\-\/]/.test(next2);
+    }
+    return false;
+  }
+
   var HEADER_HINTS = [
     'tag', 'label', 'package label', 'location', 'sublocation', 'item', 'quantity', 'qty', 'units',
     'sku', 'batch', 'production batch', 'packaged date', 'received date', 'metrc', 'current quantity',
@@ -962,16 +988,24 @@
     });
   }
 
+  var HEADER_EXACT = ['tag', 'label', 'package label', 'location', 'item', 'quantity', 'qty', 'sku', 'batch', 'product'];
+
   function scoreHeaderRow(row) {
     if (!row || !row.length) return 0;
-    var norms = row.map(normHeader).filter(Boolean);
-    if (norms.length < 2) return norms.indexOf('tag') >= 0 ? 2 : 0;
+    if (isMetrcTagValue(row[0])) return 0;
+    var norms = row.map(normHeader).filter(function (h, i) {
+      return h && !looksLikeDataCell(row[i]);
+    });
+    if (norms.length < 2) return norms.indexOf('tag') >= 0 || norms.indexOf('label') >= 0 ? 2 : 0;
     var score = 0;
+    var exactHits = 0;
     norms.forEach(function (h) {
+      if (HEADER_EXACT.indexOf(h) >= 0) exactHits++;
       HEADER_HINTS.forEach(function (hint) {
-        if (h === hint || h.indexOf(hint) >= 0) score++;
+        if (h === hint || headerColumnMatch(h, hint)) score++;
       });
     });
+    if (!exactHits) score = Math.max(0, score - 6);
     return score + Math.min(norms.length, 12);
   }
 
@@ -996,18 +1030,33 @@
     return { headers: headers, rows: rows, headerIndex: headerIndex };
   }
 
-  function buildImportPreview(norm) {
-    var cols = norm.headers.filter(Boolean).length;
-    var preview = norm.rows.length + ' rows · ' + cols + ' column' + (cols === 1 ? '' : 's');
-    if (cols) preview += ': ' + norm.headers.filter(Boolean).slice(0, 8).join(', ');
+  function buildImportPreview(norm, schemaKey, mapping) {
+    var cols = norm.headers.filter(function (h) { return h && !looksLikeDataCell(h); }).length;
+    var preview = norm.rows.length + ' row' + (norm.rows.length === 1 ? '' : 's') + ' · ' + cols + ' column' + (cols === 1 ? '' : 's');
+    if (cols) preview += ': ' + norm.headers.filter(function (h) { return h && !looksLikeDataCell(h); }).slice(0, 8).join(', ');
     if (norm.headers.length > 8) preview += '…';
     if (norm.headerIndex > 0) preview += ' · header on row ' + (norm.headerIndex + 1);
+    if (norm.rows.length && schemaKey) {
+      var useMapped = schemaKey === 'metrc' ? !metrcMapConfidence(norm.headers, mapping) : false;
+      var sample = mapRow(norm.rows[0], norm.headers, schemaKey, 'preview', {
+        sourceType: schemaKey,
+        mapping: useMapped ? mapping : null
+      });
+      if (sample) {
+        preview += '\nSample: ' + [
+          sample.tag ? ('tag ' + sample.tag.slice(0, 14) + (sample.tag.length > 14 ? '…' : '')) : '',
+          sample.address ? ('loc ' + sample.address.slice(0, 20)) : '',
+          sample.desc ? ('item ' + sample.desc.slice(0, 28) + (sample.desc.length > 28 ? '…' : '')) : '',
+          sample.qty != null ? ('qty ' + sample.qty) : ''
+        ].filter(Boolean).join(' · ');
+      }
+    }
     return preview;
   }
 
   function detectSchema(headers, sourceType) {
     if (sourceType && sourceType !== 'auto' && SCHEMA_MAP[sourceType]) return sourceType;
-    var h = headers.map(normHeader).filter(Boolean);
+    var h = headers.filter(function (hdr) { return hdr && !looksLikeDataCell(hdr); }).map(normHeader).filter(Boolean);
     if (h.indexOf('invetsigation notes') >= 0 || h.indexOf('outstanding pick quantity') >= 0) return 'picc';
     if (h.some(function (x) { return x === 'label' || x === 'package label' || x === 'tag'; })) return 'metrc';
     if (h.indexOf('item receipt location id') >= 0) return 'acreage';
@@ -1017,6 +1066,12 @@
   function parseNum(v) {
     if (v == null || v === '') return null;
     var text = String(v).replace(/,/g, '').trim();
+    if (isMetrcTagValue(text)) return null;
+    var qtyUnit = text.match(/^(-?\d+(?:\.\d+)?)\s*(?:ea|each|units?|g|grams?|oz|lb|mg|ml|pc|pcs)?\b/i);
+    if (qtyUnit) {
+      var qn = parseFloat(qtyUnit[1]);
+      return isNaN(qn) ? null : qn;
+    }
     var m = text.match(/-?\d+(?:\.\d+)?/);
     if (!m) return null;
     var n = parseFloat(m[0]);
@@ -1025,6 +1080,7 @@
   function parseMetrc(v) {
     if (!v) return null;
     var text = String(v).replace(/,/g, '').trim();
+    if (isMetrcTagValue(text)) return null;
     var nums = text.match(/-?\d+(?:\.\d+)?/g);
     if (!nums || !nums.length) return null;
     if (text.indexOf('+') >= 0) return nums.reduce(function (s, n) { return s + parseFloat(n); }, 0);
@@ -1082,19 +1138,37 @@
   function mapRowWithMapping(raw, headers, mapping, sheetName, meta) {
     var idxOf = {};
     headers.forEach(function (h, i) { idxOf[h] = i; });
+    var schemaKey = meta && meta.sourceType;
     function val(field) {
       var col = mapping[field];
       if (!col || idxOf[col] === undefined) return '';
       var v = raw[idxOf[col]];
       return v == null ? '' : String(v).trim();
     }
-    var sku = val('sku') || val('tag');
-    if (!sku) return null;
+    var qtyRaw = val('qty');
+    var qty = parseNum(qtyRaw);
     var metrcRaw = val('metrc');
+    if (!metrcRaw && qty !== null && schemaKey === 'metrc') metrcRaw = qtyRaw;
+    var address = val('address');
+    var subloc = '';
+    headers.forEach(function (h, i) {
+      if (normHeader(h) === 'sublocation') {
+        var v = raw[i];
+        subloc = v == null ? '' : String(v).trim();
+      }
+    });
+    if (subloc && address) address = address + ' / ' + subloc;
+    else if (subloc) address = subloc;
+    var tag = val('tag');
+    var sku = val('sku');
+    if (!sku) {
+      if (!tag) return null;
+      sku = tag.length > 12 ? tag.slice(0, 12) : tag;
+    }
     return attachImportMeta({
-      sheet: sheetName, lob: val('lob') || sheetName, qty: parseNum(val('qty')),
-      pick: val('pick'), address: val('address'), sku: sku, date: val('date'),
-      tag: val('tag'), desc: val('desc'), metrcRaw: metrcRaw, metrc: parseMetrc(metrcRaw),
+      sheet: sheetName, lob: val('lob') || sheetName, qty: qty,
+      pick: val('pick'), address: address, sku: sku, date: val('date'),
+      tag: tag, desc: val('desc'), metrcRaw: metrcRaw, metrc: parseMetrc(metrcRaw),
       batch: val('batch'), notes: val('notes'), asn: '', warehouse: '', receiptId: '', key: ''
     }, meta);
   }
@@ -1113,25 +1187,55 @@
     var hmap = {};
     var normList = [];
     headers.forEach(function (hdr) {
+      if (!hdr || looksLikeDataCell(hdr)) return;
       var n = normHeader(hdr);
       if (n) { hmap[n] = hdr; normList.push(n); }
     });
+    var used = {};
     function findCol(key) {
-      if (hmap[key]) return hmap[key];
+      if (hmap[key] && !used[hmap[key]]) return hmap[key];
+      var best = null, bestLen = 0;
       for (var i = 0; i < normList.length; i++) {
-        if (normList[i].indexOf(key) === 0 || key.indexOf(normList[i]) === 0) return hmap[normList[i]];
+        var h = normList[i];
+        var col = hmap[h];
+        if (used[col]) continue;
+        if (headerColumnMatch(h, key) && h.length > bestLen) {
+          best = col;
+          bestLen = h.length;
+        }
       }
-      return null;
+      return best;
     }
     var mapping = {};
     CANONICAL_FIELDS.forEach(function (field) {
       var keys = schema[field.id] || [];
       for (var i = 0; i < keys.length; i++) {
         var col = findCol(keys[i]);
-        if (col) { mapping[field.id] = col; break; }
+        if (col) {
+          mapping[field.id] = col;
+          used[col] = true;
+          break;
+        }
       }
     });
     return mapping;
+  }
+
+  function metrcMapConfidence(headers, mapping) {
+    var named = headers.filter(function (h) { return h && !looksLikeDataCell(h); });
+    if (named.length < 3) return false;
+    var hasTag = mapping.tag || named.some(function (h) {
+      var n = normHeader(h);
+      return n === 'tag' || n === 'label' || n === 'package label';
+    });
+    var hasQty = mapping.qty || named.some(function (h) {
+      return headerColumnMatch(normHeader(h), 'quantity') || normHeader(h) === 'qty';
+    });
+    var hasLocOrItem = mapping.address || mapping.desc || named.some(function (h) {
+      var n = normHeader(h);
+      return n === 'location' || n === 'item' || n === 'product';
+    });
+    return hasTag && hasQty && hasLocOrItem;
   }
 
   function cleanupEmptySheets() {
@@ -1642,10 +1746,22 @@
     }
   }
 
+  function refreshImportPreview() {
+    if (!pendingImport || !pendingImport.norm) return;
+    var schema = detectSchema(pendingImport.headers, $('importSourceType').value);
+    var mapping = pendingImport.mapping || autoColumnMap(pendingImport.headers, schema);
+    $('importPreview').textContent = (pendingImport.previewPrefix || '') +
+      buildImportPreview(pendingImport.norm, schema, mapping);
+  }
+
   function renderColumnMapper() {
     if (!pendingImport || !pendingImport.headers) return;
     var schema = detectSchema(pendingImport.headers, $('importSourceType').value);
-    var mapping = autoColumnMap(pendingImport.headers, schema);
+    var auto = autoColumnMap(pendingImport.headers, schema);
+    var mapping = pendingImport.mapping || {};
+    CANONICAL_FIELDS.forEach(function (field) {
+      if (!mapping[field.id] && auto[field.id]) mapping[field.id] = auto[field.id];
+    });
     pendingImport.mapping = mapping;
     $('columnMapBody').innerHTML = CANONICAL_FIELDS.map(function (field) {
       var opts = '<option value="">— skip —</option>' + pendingImport.headers.map(function (h) {
@@ -1654,8 +1770,12 @@
       return '<tr><th>' + field.label + (field.required ? ' *' : '') + '</th><td><select data-field="' + field.id + '">' + opts + '</select></td></tr>';
     }).join('');
     $('columnMapBody').querySelectorAll('select').forEach(function (sel) {
-      sel.onchange = function () { pendingImport.mapping[sel.getAttribute('data-field')] = sel.value; };
+      sel.onchange = function () {
+        pendingImport.mapping[sel.getAttribute('data-field')] = sel.value;
+        refreshImportPreview();
+      };
     });
+    refreshImportPreview();
   }
 
   function confirmImport() {
@@ -1664,14 +1784,18 @@
     var sourcePick = $('importSourceType').value;
     var schema = sourcePick === 'auto' ? pendingImport.detectedType : sourcePick;
     var mapping = pendingImport.mapping || autoColumnMap(pendingImport.headers, detectSchema(pendingImport.headers, schema));
+    var detected = detectSchema(pendingImport.headers, schema);
+    var confidentMetrc = detected === 'metrc' && metrcMapConfidence(pendingImport.headers, mapping);
     var opts = {
       file: pendingImport.file,
       mode: mode,
-      sourceType: detectSchema(pendingImport.headers, schema),
+      sourceType: detected,
       sheetName: $('importSheetName').value.trim() || uniqueSheetName(pendingImport.file),
       mergeKey: $('importMergeKey').value,
       mapping: mapping,
-      useMapping: sourcePick === 'stakeholder' || sourcePick === 'metrc' || mode === 'merge' || pendingImport.headers.length < 4,
+      useMapping: sourcePick === 'stakeholder' || mode === 'merge' ||
+        (sourcePick === 'metrc' && !confidentMetrc) ||
+        (pendingImport.headers.filter(function (h) { return h && !looksLikeDataCell(h); }).length < 3 && !confidentMetrc),
       importedAt: new Date().toISOString()
     };
 
@@ -1702,13 +1826,17 @@
     applyImport(opts);
   }
 
-  function prepareImportPayload(arr) {
+  function prepareImportPayload(arr, sourceType) {
     var norm = normalizeImportTable(arr);
+    var schema = detectSchema(norm.headers, sourceType || 'auto');
+    var mapping = autoColumnMap(norm.headers, schema);
     return {
       raw: norm.rows.length ? [norm.headers].concat(norm.rows) : [norm.headers],
       headers: norm.headers,
       norm: norm,
-      preview: buildImportPreview(norm)
+      schema: schema,
+      mapping: mapping,
+      preview: buildImportPreview(norm, schema, mapping)
     };
   }
 
@@ -1731,12 +1859,17 @@
       var first = prepareImportPayload(payload.workbookSheets[wb.SheetNames[0]]);
       payload.raw = first.raw;
       payload.headers = first.headers;
-      payload.preview = wb.SheetNames.length + ' sheets: ' + wb.SheetNames.join(', ') + ' · ' + first.preview;
+      payload.norm = first.norm;
+      payload.mapping = first.mapping;
+      payload.previewPrefix = wb.SheetNames.length + ' sheets: ' + wb.SheetNames.join(', ') + ' · ';
+      payload.preview = payload.previewPrefix + first.preview;
     } else {
       var arr = sheetToTable(wb.Sheets[wb.SheetNames[0]]);
       var prep = prepareImportPayload(arr);
       payload.raw = prep.raw;
       payload.headers = prep.headers;
+      payload.norm = prep.norm;
+      payload.mapping = prep.mapping;
       payload.preview = prep.preview;
     }
     payload.detectedType = detectSchema(payload.headers, 'auto');
