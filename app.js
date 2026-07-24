@@ -948,9 +948,96 @@
     'warehouse location', 'item description', 'product', 'category', 'strain', 'unit of measure'
   ];
 
+  function expandSheetRange(sheet) {
+    var range = null;
+    Object.keys(sheet).forEach(function (key) {
+      if (key.charAt(0) === '!') return;
+      try {
+        var addr = XLSX.utils.decode_cell(key);
+        if (!range) {
+          range = { s: { r: addr.r, c: addr.c }, e: { r: addr.r, c: addr.c } };
+        } else {
+          if (addr.r < range.s.r) range.s.r = addr.r;
+          if (addr.c < range.s.c) range.s.c = addr.c;
+          if (addr.r > range.e.r) range.e.r = addr.r;
+          if (addr.c > range.e.c) range.e.c = addr.c;
+        }
+      } catch (e) { /* skip invalid cell ref */ }
+    });
+    if (range) return range;
+    if (sheet['!ref']) return XLSX.utils.decode_range(sheet['!ref']);
+    return null;
+  }
+
+  function splitCsvLine(line) {
+    var out = [], cur = '', inQ = false;
+    for (var i = 0; i < line.length; i++) {
+      var ch = line[i];
+      if (ch === '"') {
+        if (inQ && line[i + 1] === '"') { cur += '"'; i++; continue; }
+        inQ = !inQ;
+        continue;
+      }
+      if (!inQ && ch === ',') { out.push(cur.trim()); cur = ''; continue; }
+      cur += ch;
+    }
+    out.push(cur.trim());
+    return out;
+  }
+
+  function tableMaxCols(table) {
+    var m = 0;
+    (table || []).forEach(function (row) {
+      if (row) m = Math.max(m, row.length);
+    });
+    return m;
+  }
+
+  function maybeExpandDelimitedTable(table) {
+    var padded = padTableRows(table);
+    if (tableMaxCols(padded) > 1) return padded;
+    if (!padded.length) return padded;
+    var needsSplit = padded.some(function (row) {
+      var s = String(row[0] || '');
+      return s.indexOf('\t') >= 0 || (s.indexOf(',') >= 0 && splitCsvLine(s).length > 1);
+    });
+    if (!needsSplit) return padded;
+    var delim = padded.some(function (row) { return String(row[0] || '').indexOf('\t') >= 0; }) ? '\t' : ',';
+    return padded.map(function (row) {
+      var s = String(row[0] || '');
+      return delim === '\t' ? s.split('\t') : splitCsvLine(s);
+    });
+  }
+
+  function sheetToTableViaCsv(sheet) {
+    try {
+      var csv = XLSX.utils.sheet_to_csv(sheet, { FS: ',', RS: '\n', blankrows: false });
+      if (!csv || csv.indexOf(',') < 0) return null;
+      var lines = csv.split(/\r?\n/).filter(function (l) { return l.trim(); });
+      if (lines.length < 1) return null;
+      var table = lines.map(function (line) { return splitCsvLine(line); });
+      return tableMaxCols(table) > 1 ? table : null;
+    } catch (e) { return null; }
+  }
+
   function sheetToTable(sheet) {
-    if (!sheet || !sheet['!ref']) return [];
-    var range = XLSX.utils.decode_range(sheet['!ref']);
+    if (!sheet) return [];
+    try {
+      var viaJson = XLSX.utils.sheet_to_json(sheet, {
+        header: 1, defval: '', blankrows: false, raw: false, dateNF: 'm/d/yyyy'
+      });
+      if (viaJson && viaJson.length) {
+        var fromJson = viaJson.map(function (row) {
+          return (row || []).map(function (c) { return c == null ? '' : String(c).trim(); });
+        });
+        fromJson = maybeExpandDelimitedTable(fromJson);
+        if (tableMaxCols(fromJson) > 1 || fromJson.length > 1) return fromJson;
+      }
+    } catch (e) { /* fall through */ }
+    var viaCsv = sheetToTableViaCsv(sheet);
+    if (viaCsv) return maybeExpandDelimitedTable(viaCsv);
+    var range = expandSheetRange(sheet);
+    if (!range) return [];
     var rows = [];
     for (var R = range.s.r; R <= range.e.r; R++) {
       var row = [];
@@ -958,13 +1045,13 @@
         var ref = XLSX.utils.encode_cell({ r: R, c: C });
         var cell = sheet[ref];
         if (!cell) row.push('');
-        else if (cell.w != null) row.push(String(cell.w));
-        else if (cell.v != null) row.push(String(cell.v));
+        else if (cell.w != null) row.push(String(cell.w).trim());
+        else if (cell.v != null) row.push(String(cell.v).trim());
         else row.push('');
       }
       rows.push(row);
     }
-    return rows;
+    return maybeExpandDelimitedTable(rows);
   }
 
   function padTableRows(arr) {
@@ -1019,14 +1106,27 @@
     return best.score >= 3 ? best.idx : 0;
   }
 
+  function labelImportHeaders(headers, rows) {
+    var maxLen = headers.length;
+    (rows || []).forEach(function (r) { maxLen = Math.max(maxLen, (r || []).length); });
+    var out = [];
+    for (var i = 0; i < maxLen; i++) {
+      var h = (headers[i] != null) ? String(headers[i]).trim() : '';
+      if (!h || looksLikeDataCell(h)) h = 'Column ' + (i + 1);
+      out.push(h);
+    }
+    return out;
+  }
+
   function normalizeImportTable(arr) {
-    var table = padTableRows(arr);
+    var table = maybeExpandDelimitedTable(padTableRows(arr));
     if (!table.length) return { headers: [], rows: [], headerIndex: 0 };
     var headerIndex = findHeaderRowIndex(table);
-    var headers = table[headerIndex].map(function (h) { return String(h || '').trim(); });
+    var rawHeaders = table[headerIndex].map(function (h) { return String(h || '').trim(); });
     var rows = table.slice(headerIndex + 1).filter(function (row) {
       return row && row.some(function (c) { return String(c || '').trim(); });
     });
+    var headers = labelImportHeaders(rawHeaders, rows);
     return { headers: headers, rows: rows, headerIndex: headerIndex };
   }
 
@@ -1036,6 +1136,9 @@
     if (cols) preview += ': ' + norm.headers.filter(function (h) { return h && !looksLikeDataCell(h); }).slice(0, 8).join(', ');
     if (norm.headers.length > 8) preview += '…';
     if (norm.headerIndex > 0) preview += ' · header on row ' + (norm.headerIndex + 1);
+    if (norm.headers.length <= 1) {
+      preview += '\n⚠ Only 1 column detected — enable Location, Item, Quantity, etc. in Metrc\'s column picker before exporting, or re-export as CSV.';
+    }
     if (norm.rows.length && schemaKey) {
       var useMapped = schemaKey === 'metrc' ? !metrcMapConfidence(norm.headers, mapping) : false;
       var sample = mapRow(norm.rows[0], norm.headers, schemaKey, 'preview', {
@@ -1182,7 +1285,25 @@
     return row;
   }
 
-  function autoColumnMap(headers, schemaKey) {
+  function inferMappingFromSample(headers, rows, schemaKey) {
+    if (!rows || !rows.length || schemaKey !== 'metrc') return {};
+    var sample = rows[0] || [];
+    var mapping = {};
+    headers.forEach(function (h, i) {
+      var v = String(sample[i] == null ? '' : sample[i]).trim();
+      if (!v || !h) return;
+      var n = normHeader(h);
+      if (HEADER_EXACT.indexOf(n) >= 0 || n.indexOf('column ') !== 0) return;
+      if (isMetrcTagValue(v) && !mapping.tag) mapping.tag = h;
+      else if (/^\d+(\.\d+)?\s*(ea|each|units?|g|grams?)?$/i.test(v) && !mapping.qty) mapping.qty = h;
+      else if (/metrc location|warehouse/i.test(v) && !mapping.address) mapping.address = h;
+      else if (/\d{1,2}\/\d{1,2}\/\d{2,4}/.test(v) && !mapping.date) mapping.date = h;
+      else if (v.length > 12 && !isMetrcTagValue(v) && !/^\d+(\.\d+)?/.test(v) && !mapping.desc) mapping.desc = h;
+    });
+    return mapping;
+  }
+
+  function autoColumnMap(headers, schemaKey, sampleRows) {
     var schema = SCHEMA_MAP[schemaKey] || SCHEMA_MAP.stakeholder;
     var hmap = {};
     var normList = [];
@@ -1217,6 +1338,12 @@
           break;
         }
       }
+    });
+    var inferred = inferMappingFromSample(headers, sampleRows, schemaKey);
+    CANONICAL_FIELDS.forEach(function (field) {
+      if (mapping[field.id] || !inferred[field.id] || used[inferred[field.id]]) return;
+      mapping[field.id] = inferred[field.id];
+      used[inferred[field.id]] = true;
     });
     return mapping;
   }
@@ -1581,7 +1708,7 @@
     var headers = norm.headers;
     if (!headers.length) return { headers: [], rows: [], mapping: {} };
     var schema = detectSchema(headers, opts.sourceType);
-    var mapping = opts.mapping || autoColumnMap(headers, schema);
+    var mapping = opts.mapping || autoColumnMap(headers, schema, norm.rows);
     var meta = {
       file: opts.file, sourceType: opts.sourceType || schema,
       importedAt: opts.importedAt, mapping: opts.useMapping ? mapping : null
@@ -1721,7 +1848,9 @@
     $('importSourceType').value = payload.detectedType === 'metrc' ? 'metrc' : (payload.detectedType === 'picc' ? 'picc' : 'auto');
     $('importPreview').textContent = payload.preview;
     updateImportModeUI();
-    renderColumnMapper();
+    var src = $('importSourceType').value;
+    if (src === 'metrc' || src === 'stakeholder' || payload.detectedType === 'metrc') applyAutoMapAll();
+    else renderColumnMapper();
     $('importModal').classList.add('show');
   }
 
@@ -1746,28 +1875,56 @@
     }
   }
 
+  function applyAutoMapAll() {
+    if (!pendingImport || !pendingImport.headers) return;
+    var schema = detectSchema(pendingImport.headers, $('importSourceType').value);
+    pendingImport.mapping = autoColumnMap(pendingImport.headers, schema, pendingImport.norm.rows);
+    renderColumnMapper({ replace: true });
+  }
+
+  function clearMapAll() {
+    if (!pendingImport) return;
+    pendingImport.mapping = {};
+    CANONICAL_FIELDS.forEach(function (f) { pendingImport.mapping[f.id] = ''; });
+    renderColumnMapper({ replace: true });
+  }
+
   function refreshImportPreview() {
     if (!pendingImport || !pendingImport.norm) return;
     var schema = detectSchema(pendingImport.headers, $('importSourceType').value);
-    var mapping = pendingImport.mapping || autoColumnMap(pendingImport.headers, schema);
+    var mapping = pendingImport.mapping || autoColumnMap(pendingImport.headers, schema, pendingImport.norm.rows);
     $('importPreview').textContent = (pendingImport.previewPrefix || '') +
       buildImportPreview(pendingImport.norm, schema, mapping);
   }
 
-  function renderColumnMapper() {
+  function renderColumnMapper(opts) {
+    opts = opts || {};
     if (!pendingImport || !pendingImport.headers) return;
     var schema = detectSchema(pendingImport.headers, $('importSourceType').value);
-    var auto = autoColumnMap(pendingImport.headers, schema);
-    var mapping = pendingImport.mapping || {};
-    CANONICAL_FIELDS.forEach(function (field) {
-      if (!mapping[field.id] && auto[field.id]) mapping[field.id] = auto[field.id];
+    var auto = autoColumnMap(pendingImport.headers, schema, pendingImport.norm.rows);
+    var mapping;
+    if (opts.replace) {
+      mapping = pendingImport.mapping || {};
+    } else {
+      mapping = pendingImport.mapping || {};
+      CANONICAL_FIELDS.forEach(function (field) {
+        if (!mapping[field.id] && auto[field.id]) mapping[field.id] = auto[field.id];
+      });
+      pendingImport.mapping = mapping;
+    }
+    var headerOpts = pendingImport.headers.map(function (h, i) {
+      var label = h || ('Column ' + (i + 1));
+      return { value: h, label: label };
+    }).filter(function (o, i, arr) {
+      return o.value || pendingImport.norm.rows.some(function (row) {
+        return row && row[i] != null && String(row[i]).trim() !== '';
+      });
     });
-    pendingImport.mapping = mapping;
     $('columnMapBody').innerHTML = CANONICAL_FIELDS.map(function (field) {
-      var opts = '<option value="">— skip —</option>' + pendingImport.headers.map(function (h) {
-        return '<option value="' + esc(h) + '"' + (mapping[field.id] === h ? ' selected' : '') + '>' + esc(h) + '</option>';
+      var optsHtml = '<option value="">— skip —</option>' + headerOpts.map(function (o) {
+        return '<option value="' + esc(o.value) + '"' + (mapping[field.id] === o.value ? ' selected' : '') + '>' + esc(o.label) + '</option>';
       }).join('');
-      return '<tr><th>' + field.label + (field.required ? ' *' : '') + '</th><td><select data-field="' + field.id + '">' + opts + '</select></td></tr>';
+      return '<tr><th>' + field.label + (field.required ? ' *' : '') + '</th><td><select data-field="' + field.id + '">' + optsHtml + '</select></td></tr>';
     }).join('');
     $('columnMapBody').querySelectorAll('select').forEach(function (sel) {
       sel.onchange = function () {
@@ -1783,7 +1940,7 @@
     var mode = $('importMode').value;
     var sourcePick = $('importSourceType').value;
     var schema = sourcePick === 'auto' ? pendingImport.detectedType : sourcePick;
-    var mapping = pendingImport.mapping || autoColumnMap(pendingImport.headers, detectSchema(pendingImport.headers, schema));
+    var mapping = pendingImport.mapping || autoColumnMap(pendingImport.headers, detectSchema(pendingImport.headers, schema), pendingImport.norm.rows);
     var detected = detectSchema(pendingImport.headers, schema);
     var confidentMetrc = detected === 'metrc' && metrcMapConfidence(pendingImport.headers, mapping);
     var opts = {
@@ -1829,7 +1986,7 @@
   function prepareImportPayload(arr, sourceType) {
     var norm = normalizeImportTable(arr);
     var schema = detectSchema(norm.headers, sourceType || 'auto');
-    var mapping = autoColumnMap(norm.headers, schema);
+    var mapping = autoColumnMap(norm.headers, schema, norm.rows);
     return {
       raw: norm.rows.length ? [norm.headers].concat(norm.rows) : [norm.headers],
       headers: norm.headers,
@@ -2862,8 +3019,10 @@
 
     $('importCancel').onclick = function () { $('importModal').classList.remove('show'); pendingImport = null; };
     $('importConfirm').onclick = confirmImport;
+    $('importMapAll').onclick = applyAutoMapAll;
+    $('importMapClear').onclick = clearMapAll;
     $('importMode').onchange = updateImportModeUI;
-    $('importSourceType').onchange = function () { updateImportModeUI(); renderColumnMapper(); };
+    $('importSourceType').onchange = function () { updateImportModeUI(); applyAutoMapAll(); };
     $('btnClearData').onclick = clearAllData;
 
     $('btnExportSession').onclick = function () {
