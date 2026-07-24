@@ -36,8 +36,9 @@ button,input,select,textarea{font:inherit;color:inherit}
 .logo{width:36px;height:36px;border-radius:9px;background:linear-gradient(135deg,var(--accent),var(--accent2));display:grid;place-items:center;font-weight:800;font-size:.85rem;color:#fff;flex-shrink:0}
 .brand h1{font-size:.95rem;font-weight:700}
 .brand p{font-size:.68rem;color:var(--muted)}
-.load-zone{border:1px dashed var(--border);border-radius:8px;padding:7px 12px;font-size:.74rem;color:var(--muted);cursor:pointer;max-width:360px}
+.load-zone{border:1px dashed var(--border);border-radius:8px;padding:7px 12px;font-size:.74rem;color:var(--muted);cursor:pointer;max-width:360px;position:relative}
 .load-zone:hover,.load-zone.drag{border-color:var(--accent);color:var(--accent);background:rgba(79,142,247,.05)}
+.load-zone input[type=file]{position:absolute;width:0;height:0;opacity:0;pointer-events:none}
 .load-zone.loaded{border-style:solid;color:var(--ok);border-color:rgba(34,197,94,.4)}
 .top-actions{margin-left:auto;display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .inp{background:var(--surface2);border:1px solid var(--border);border-radius:7px;padding:6px 10px;font-size:.76rem;min-width:0}
@@ -225,10 +226,11 @@ body.compact td{padding:3px 7px}body.compact th{padding:4px 7px}
         <p>Nabis ROC · METRC + InfoPlus discrepancy resolution</p>
       </div>
     </div>
-    <label class="load-zone" id="loadZone">
-      <input type="file" id="fileInput" accept=".xlsx,.xls,.csv" multiple hidden>
-      <span id="loadLabel">Add file · .xlsx / .csv (one or many)</span>
+    <label class="load-zone" id="loadZone" for="fileInput">
+      <input type="file" id="fileInput" accept=".xlsx,.xls,.csv,.tsv,text/csv,text/comma-separated-values,text/plain,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/csv" multiple>
+      <span id="loadLabel">Add file · .xlsx / .csv (click or drag here)</span>
     </label>
+    <button type="button" class="btn" id="btnChooseFile" title="Choose spreadsheet file">Choose file</button>
     <input class="inp" id="auditorName" placeholder="Your name (audit trail)" style="width:150px">
     <div class="top-actions">
       <button class="btn" id="btnClearData" title="Clear all imported data">Clear data</button>

@@ -1713,8 +1713,14 @@
   }
 
   function parseFileToPending(file, content, isBinary) {
-    var wb = XLSX.read(content, { type: isBinary ? 'array' : 'string', cellDates: true, cellText: true });
-    var isCsv = file.name.toLowerCase().endsWith('.csv');
+    var wb;
+    try {
+      wb = XLSX.read(content, { type: isBinary ? 'array' : 'string', cellDates: true, cellText: true });
+    } catch (e) {
+      toast('Could not parse file — try File → Download → CSV from Google Sheets');
+      return;
+    }
+    var isCsv = fileKind(file) === 'csv';
     var payload = { file: file.name, isCsv: isCsv, isWorkbook: !isCsv && wb.SheetNames.length > 1 };
 
     if (!isCsv && wb.SheetNames.length > 1) {
@@ -1737,11 +1743,45 @@
     openImportModal(payload);
   }
 
+  function fileKind(file) {
+    if (!file) return null;
+    var name = (file.name || '').toLowerCase();
+    var type = (file.type || '').toLowerCase();
+    if (name.endsWith('.csv') || name.endsWith('.tsv') || type.indexOf('csv') >= 0 ||
+        type === 'text/plain' || type === 'text/comma-separated-values' || type === 'text/tab-separated-values') return 'csv';
+    if (name.endsWith('.xlsx') || name.endsWith('.xls') || name.endsWith('.xlsm') ||
+        type.indexOf('spreadsheet') >= 0 || type.indexOf('excel') >= 0 ||
+        type === 'application/vnd.ms-excel' ||
+        type === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') return 'xlsx';
+    return null;
+  }
+
+  function handleFiles(fileList) {
+    if (!fileList || !fileList.length) return;
+    var files = Array.prototype.slice.call(fileList);
+    var supported = files.filter(function (f) { return fileKind(f); });
+    if (!supported.length) {
+      toast('Unsupported file — use .xlsx, .xls, or .csv');
+      return;
+    }
+    if (files.length > supported.length) {
+      toast('Skipped ' + (files.length - supported.length) + ' unsupported file(s)');
+    }
+    supported.forEach(function (file, i) {
+      setTimeout(function () { handleFile(file); }, i * 50);
+    });
+  }
+
   function handleFile(file) {
     if (!file) return;
+    var kind = fileKind(file);
+    if (!kind) {
+      toast('Unsupported file type: ' + (file.name || 'unknown') + ' — use .xlsx or .csv');
+      return;
+    }
     var reader = new FileReader();
-    var isCsv = file.name.toLowerCase().endsWith('.csv');
-    if (isCsv) {
+    reader.onerror = function () { toast('Could not read file — try again or re-export as CSV'); };
+    if (kind === 'csv') {
       reader.onload = function (e) { parseFileToPending(file, e.target.result, false); };
       reader.readAsText(file);
     } else {
@@ -2672,15 +2712,19 @@
     $('pageSize').onchange = function () { pageSize = parseInt(this.value, 10); currentPage = 1; saveSettings(); renderTable(); };
     $('auditorName').onchange = saveSettings;
 
-    var lz = $('loadZone'), fi = $('fileInput');
-    lz.onclick = function () { fi.click(); };
-    fi.onchange = function () { handleFile(fi.files[0]); fi.value = ''; };
-    lz.ondragover = function (e) { e.preventDefault(); lz.classList.add('drag'); };
-    lz.ondragleave = function () { lz.classList.remove('drag'); };
+    var lz = $('loadZone'), fi = $('fileInput'), btnChoose = $('btnChooseFile');
+    if (btnChoose) btnChoose.onclick = function () { fi.click(); };
+    fi.onchange = function () {
+      handleFiles(fi.files);
+      fi.value = '';
+    };
+    lz.ondragover = function (e) { e.preventDefault(); e.stopPropagation(); lz.classList.add('drag'); };
+    lz.ondragleave = function (e) { e.preventDefault(); lz.classList.remove('drag'); };
     lz.ondrop = function (e) {
       e.preventDefault();
+      e.stopPropagation();
       lz.classList.remove('drag');
-      if (e.dataTransfer.files && e.dataTransfer.files.length) handleFile(e.dataTransfer.files[0]);
+      if (e.dataTransfer.files && e.dataTransfer.files.length) handleFiles(e.dataTransfer.files);
     };
 
     $('importCancel').onclick = function () { $('importModal').classList.remove('show'); pendingImport = null; };
